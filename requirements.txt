@@ -1,0 +1,9 @@
+fastapi
+uvicorn[standard]
+python-dotenv
+requests
+pydantic
+pdfplumber
+python-docx
+openpyxl
+python-pptx
