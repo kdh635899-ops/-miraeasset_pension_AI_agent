@@ -1,0 +1,171 @@
+"""안내문서(guide) 인덱스에 대한 하이브리드 검색 (벡터 + BM25).
+
+- 벡터: CLOVA Embedding V2로 질의를 임베딩 → FAISS 코사인 유사도 검색
+- 키워드: Kiwi 형태소 분석 → rank_bm25 (BM25Okapi)
+- 결합: RRF(Reciprocal Rank Fusion). BM25 점수(코퍼스 크기에 따라 스케일이
+  들쭉날쭉한 비정규 점수)와 코사인 유사도(-1~1로 유계)는 척도가 달라 가중합을
+  쓰려면 정규화 튜닝이 필요하다. RRF는 점수가 아니라 순위(rank)만 쓰므로
+  척도 차이에 영향받지 않고, 표준 상수 k=60 외에 튜닝이 필요 없다.
+
+실행: 프로젝트 루트에서 `python src/retrieve/search.py` (5개 테스트 질의로
+벡터 단독/BM25 단독/하이브리드 결과를 비교 출력한다)
+"""
+from __future__ import annotations
+
+import json
+import pickle
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import utils.encoding  # noqa: E402  (Windows 콘솔 UTF-8 강제)
+
+import faiss  # noqa: E402
+import numpy as np  # noqa: E402
+from kiwipiepy import Kiwi  # noqa: E402
+from rank_bm25 import BM25Okapi  # noqa: E402
+
+from clova.client import embed  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+CHUNKS_PATH = ROOT / "data" / "chunks" / "chunks.jsonl"
+INDEX_DIR = ROOT / "data" / "index" / "guide"
+FAISS_PATH = INDEX_DIR / "vectors.faiss"
+ID_MAP_PATH = INDEX_DIR / "id_map.json"
+BM25_PATH = INDEX_DIR / "bm25.pkl"
+
+# BM25 토큰화 시 남길 품사 (명사/외국어/한자/숫자 — 조사·어미는 검색에 잡음이라 제거)
+KEEP_TAGS = ("NNG", "NNP", "SL", "SH", "SN")
+
+# Kiwi 기본 사전이 어색하게 쪼개거나(예: "옵트인"→"옵트"+"이"+"ㄴ"), 통짜로
+# 남겨야 검색 정확도가 좋은 연금 도메인 복합명사 (build_index.py의 확인 결과 기반)
+DOMAIN_TERMS = [
+    "중도인출", "세액공제", "연금저축", "디폴트옵션", "옵트인", "실물이전",
+    "확정기여형", "확정급여형", "퇴직연금", "연금수령한도", "위험등급", "총보수",
+    "연금계좌", "이연퇴직소득", "부득이한사유", "운용지시", "가입자부담금",
+    "재원확정", "계약이전", "중도해지", "연금외수령",
+]
+
+RRF_K = 60
+RRF_POOL = 50
+
+
+_kiwi: Kiwi | None = None
+
+
+def get_kiwi() -> Kiwi:
+    global _kiwi
+    if _kiwi is None:
+        k = Kiwi()
+        for term in DOMAIN_TERMS:
+            k.add_user_word(term, "NNG")
+        _kiwi = k
+    return _kiwi
+
+
+def tokenize(text: str) -> list[str]:
+    return [t.form for t in get_kiwi().tokenize(text) if t.tag in KEEP_TAGS]
+
+
+@dataclass
+class Resources:
+    chunks: dict  # chunk_id -> chunk dict
+    id_map: list[str]  # FAISS/BM25 행 순서 → chunk_id
+    index: faiss.Index
+    bm25: BM25Okapi
+
+
+def load_resources() -> Resources:
+    chunks = {}
+    with CHUNKS_PATH.open(encoding="utf-8") as f:
+        for line in f:
+            c = json.loads(line)
+            chunks[c["chunk_id"]] = c
+    id_map = json.loads(ID_MAP_PATH.read_text(encoding="utf-8"))
+    index = faiss.read_index(str(FAISS_PATH))
+    with BM25_PATH.open("rb") as f:
+        bm25 = pickle.load(f)
+    return Resources(chunks=chunks, id_map=id_map, index=index, bm25=bm25)
+
+
+def _to_result(chunk_id: str, score: float, resources: Resources) -> dict:
+    c = resources.chunks[chunk_id]
+    return {
+        "chunk_id": chunk_id,
+        "source_file": c["source_file"],
+        "heading": c["heading"],
+        "text": c["text"],
+        "score": score,
+    }
+
+
+def embed_query(query: str) -> np.ndarray:
+    vec = np.array(embed(query).vector, dtype="float32").reshape(1, -1)
+    faiss.normalize_L2(vec)
+    return vec
+
+
+def vector_search(query: str, resources: Resources, top_k: int = 20) -> list[dict]:
+    vec = embed_query(query)
+    scores, idxs = resources.index.search(vec, min(top_k, len(resources.id_map)))
+    results = []
+    for score, idx in zip(scores[0], idxs[0]):
+        if idx < 0:
+            continue
+        results.append(_to_result(resources.id_map[idx], float(score), resources))
+    return results
+
+
+def bm25_search(query: str, resources: Resources, top_k: int = 20) -> list[dict]:
+    tokens = tokenize(query)
+    scores = resources.bm25.get_scores(tokens)
+    order = np.argsort(scores)[::-1][:top_k]
+    return [_to_result(resources.id_map[i], float(scores[i]), resources) for i in order]
+
+
+def hybrid_search(query: str, resources: Resources, top_k: int = 20) -> list[dict]:
+    vec_ids = [r["chunk_id"] for r in vector_search(query, resources, RRF_POOL)]
+    bm25_ids = [r["chunk_id"] for r in bm25_search(query, resources, RRF_POOL)]
+
+    rrf_scores: dict[str, float] = {}
+    for ranking in (vec_ids, bm25_ids):
+        for rank, chunk_id in enumerate(ranking, start=1):
+            rrf_scores[chunk_id] = rrf_scores.get(chunk_id, 0.0) + 1.0 / (RRF_K + rank)
+
+    ranked = sorted(rrf_scores.items(), key=lambda kv: kv[1], reverse=True)[:top_k]
+    return [_to_result(chunk_id, score, resources) for chunk_id, score in ranked]
+
+
+# ------------------------------------------------------------------- 검색 테스트 ----
+
+TEST_QUERIES = [
+    "DC와 DB, 퇴직금이 정해지는 방식이랑 운용 주체가 어떻게 다른가요?",
+    "연금저축이랑 IRP에 넣으면 세액공제 얼마까지 되나요? 다 합쳐서요.",
+    "중도인출 하면 어떤 불이익이 있나요?",
+    "디폴트옵션이 뭔가요?",
+    "실물이전이 안 되는 경우는 언제인가요?",
+]
+
+
+def _print_result_row(rank: int, r: dict) -> None:
+    preview = r["text"][:100].replace("\n", " ")
+    print(f"  {rank}. [{r['score']:.4f}] {r['source_file']} / {r['heading']} / {preview}")
+
+
+def run_test_queries(resources: Resources) -> None:
+    for q in TEST_QUERIES:
+        print(f"\n{'=' * 80}\n질의: {q}\n{'=' * 80}")
+        for label, fn in (("벡터 단독", vector_search), ("BM25 단독", bm25_search), ("하이브리드(RRF)", hybrid_search)):
+            print(f"\n--- {label} (top 5) ---")
+            for i, r in enumerate(fn(q, resources, 5), start=1):
+                _print_result_row(i, r)
+
+
+def main():
+    resources = load_resources()
+    run_test_queries(resources)
+
+
+if __name__ == "__main__":
+    main()

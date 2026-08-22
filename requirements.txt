@@ -4,6 +4,11 @@ python-dotenv
 requests
 pydantic
 pdfplumber
+pymupdf
 python-docx
 openpyxl
 python-pptx
+faiss-cpu
+rank_bm25
+kiwipiepy
+numpy
