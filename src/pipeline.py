@@ -1,8 +1,10 @@
 """전체 파이프라인: 질의 → 하이브리드 검색(top20) → 리랭커 → RAG Reasoning → 결과.
 
-RAG Reasoning이 tool(search_guide)을 호출할 때마다 [하이브리드 검색 top20 → 리랭커]를
+RAG Reasoning이 tool(search_guide/search_product)을 호출할 때마다 [하이브리드 검색 top20 → 리랭커]를
 새로 수행한다. 복합 질의를 여러 하위 질의로 쪼개 도구를 여러 번 호출하면, 하위 질의마다
 독립적으로 검색+리랭킹이 돌아가고 그 기록이 retrieval_steps에 남는다.
+search_product는 Phase 2-B 이전(투자설명서 인덱스 없음)에는 "아직 준비되지 않음"
+스텁으로 동작한다(_product_not_ready_fn).
 
 FastAPI 연동은 다음 단계 — 여기서는 파이프라인 함수(run_pipeline)까지만 만든다.
 """
@@ -16,7 +18,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import utils.encoding  # noqa: E402  (Windows 콘솔 UTF-8 강제)
 
 from clova.client import get_usage, reset_usage  # noqa: E402
-from generate.rag_reasoning import GUIDE_TOOL, ToolCallRecord, run_rag_reasoning  # noqa: E402
+from generate.rag_reasoning import (  # noqa: E402
+    GUIDE_TOOL,
+    PRODUCT_TOOL,
+    SearchFn,
+    ToolCallRecord,
+    run_rag_reasoning,
+)
 from retrieve.rerank import RerankOutcome, cited_chunks, rerank_search_results  # noqa: E402
 from retrieve.search import Resources, hybrid_search, load_resources  # noqa: E402
 from verify.l1_arithmetic import ArithmeticAnnotation, annotate_arithmetic  # noqa: E402
@@ -35,6 +43,7 @@ PRICE_PER_1K_KRW = {
 @dataclass
 class RetrievalStep:
     """RAG Reasoning의 tool 호출 1회에 대응하는 검색+리랭킹 기록 (think_trace 재료)."""
+    index_name: str  # 어느 인덱스(guide/product)에서 검색했는지
     query: str
     hybrid_chunk_ids: list[str]
     cited_documents: list[dict]
@@ -71,17 +80,21 @@ def estimate_cost(usage: dict[str, dict[str, int]]) -> dict[str, float]:
     return cost
 
 
-def run_pipeline(question: str, resources: Resources, top_k: int = TOP_K) -> PipelineResult:
-    reset_usage()
-    retrieval_steps: list[RetrievalStep] = []
-    all_cited: dict[str, dict] = {}  # chunk_id -> {"id","doc"}, 여러 라운드에 걸친 중복 제거
-
+def _make_search_fn(
+    resources: Resources,
+    top_k: int,
+    retrieval_steps: list[RetrievalStep],
+    all_cited: dict[str, dict],
+) -> SearchFn:
+    """resources(guide 또는 product)에 대해 [하이브리드 검색 → 리랭커]를 수행하는
+    tool 실행기를 만든다. index_name은 resources에서 그대로 가져와 think_trace에 남긴다."""
     def search_fn(query: str) -> tuple[list[dict], list[str]]:
         hybrid_results = hybrid_search(query, resources, top_k)
         outcome: RerankOutcome = rerank_search_results(query, hybrid_results)
         hits = cited_chunks(hybrid_results, outcome)
 
         retrieval_steps.append(RetrievalStep(
+            index_name=resources.index_name,
             query=query,
             hybrid_chunk_ids=[r["chunk_id"] for r in hybrid_results],
             cited_documents=outcome.cited_documents,
@@ -92,7 +105,43 @@ def run_pipeline(question: str, resources: Resources, top_k: int = TOP_K) -> Pip
             all_cited[d["id"]] = d
         return hits, outcome.suggested_queries
 
-    outcome = run_rag_reasoning(question, search_fn, tools=[GUIDE_TOOL])
+    return search_fn
+
+
+def _product_not_ready_fn(query: str) -> tuple[list[dict], list[str]]:
+    """product 인덱스가 아직 준비되지 않은 동안 PRODUCT_TOOL 자리를 채우는 스텁.
+    빈 검색 결과 대신 suggested_queries로 사유를 알려 모델이 안내문서로 되돌아가게 한다."""
+    return [], ["투자설명서(product) 인덱스가 아직 준비되지 않았습니다. search_guide로 다시 시도하세요."]
+
+
+def try_load_product_resources() -> Resources | None:
+    """data/index/product/가 아직 없으면(Phase 2-B 이전) None을 반환한다."""
+    try:
+        return load_resources("product")
+    except FileNotFoundError:
+        return None
+
+
+def run_pipeline(
+    question: str,
+    guide_resources: Resources,
+    product_resources: Resources | None = None,
+    top_k: int = TOP_K,
+) -> PipelineResult:
+    reset_usage()
+    retrieval_steps: list[RetrievalStep] = []
+    all_cited: dict[str, dict] = {}  # chunk_id -> {"id","doc"}, 여러 라운드에 걸친 중복 제거
+
+    search_fns: dict[str, SearchFn] = {
+        "search_guide": _make_search_fn(guide_resources, top_k, retrieval_steps, all_cited),
+        "search_product": (
+            _make_search_fn(product_resources, top_k, retrieval_steps, all_cited)
+            if product_resources is not None
+            else _product_not_ready_fn
+        ),
+    }
+
+    outcome = run_rag_reasoning(question, search_fns, tools=[GUIDE_TOOL, PRODUCT_TOOL])
 
     usage = get_usage()
     normalized_answer = normalize_answer_tags(outcome.answer)
@@ -115,8 +164,11 @@ def run_pipeline(question: str, resources: Resources, top_k: int = TOP_K) -> Pip
 
 
 def main():
-    resources = load_resources()
-    result = run_pipeline("연금저축이랑 IRP에 넣으면 세액공제 얼마까지 되나요?", resources)
+    guide_resources = load_resources("guide")
+    product_resources = try_load_product_resources()
+    result = run_pipeline(
+        "연금저축이랑 IRP에 넣으면 세액공제 얼마까지 되나요?", guide_resources, product_resources,
+    )
     print(result.answer)
     print(result.cost_krw)
 

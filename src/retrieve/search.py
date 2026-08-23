@@ -1,4 +1,4 @@
-"""안내문서(guide) 인덱스에 대한 하이브리드 검색 (벡터 + BM25).
+"""인덱스(guide/product 등)에 대한 하이브리드 검색 (벡터 + BM25).
 
 - 벡터: CLOVA Embedding V2로 질의를 임베딩 → FAISS 코사인 유사도 검색
 - 키워드: Kiwi 형태소 분석 → rank_bm25 (BM25Okapi)
@@ -29,11 +29,16 @@ from rank_bm25 import BM25Okapi  # noqa: E402
 from clova.client import embed  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-CHUNKS_PATH = ROOT / "data" / "chunks" / "chunks.jsonl"
-INDEX_DIR = ROOT / "data" / "index" / "guide"
-FAISS_PATH = INDEX_DIR / "vectors.faiss"
-ID_MAP_PATH = INDEX_DIR / "id_map.json"
-BM25_PATH = INDEX_DIR / "bm25.pkl"
+INDEX_ROOT = ROOT / "data" / "index"
+# guide는 build_index.py가 이미 이 경로에 만들어둔 레거시 위치라 회귀 방지를 위해
+# 예외로 유지한다. 그 외 인덱스(product 등)는 data/index/{index_name}/chunks.jsonl이 표준 경로.
+_GUIDE_CHUNKS_PATH = ROOT / "data" / "chunks" / "chunks.jsonl"
+
+
+def _chunks_path(index_name: str) -> Path:
+    if index_name == "guide":
+        return _GUIDE_CHUNKS_PATH
+    return INDEX_ROOT / index_name / "chunks.jsonl"
 
 # BM25 토큰화 시 남길 품사 (명사/외국어/한자/숫자 — 조사·어미는 검색에 잡음이라 제거)
 KEEP_TAGS = ("NNG", "NNP", "SL", "SH", "SN")
@@ -70,23 +75,27 @@ def tokenize(text: str) -> list[str]:
 
 @dataclass
 class Resources:
+    index_name: str  # "guide" | "product" 등 — RetrievalStep/think_trace에서 출처 표시용
     chunks: dict  # chunk_id -> chunk dict
     id_map: list[str]  # FAISS/BM25 행 순서 → chunk_id
     index: faiss.Index
     bm25: BM25Okapi
 
 
-def load_resources() -> Resources:
+def load_resources(index_name: str = "guide") -> Resources:
+    """data/index/{index_name}/에서 FAISS·BM25·id_map을 로드한다 (chunks.jsonl 경로는
+    _chunks_path() 참고 — guide만 레거시 경로 유지)."""
+    index_dir = INDEX_ROOT / index_name
     chunks = {}
-    with CHUNKS_PATH.open(encoding="utf-8") as f:
+    with _chunks_path(index_name).open(encoding="utf-8") as f:
         for line in f:
             c = json.loads(line)
             chunks[c["chunk_id"]] = c
-    id_map = json.loads(ID_MAP_PATH.read_text(encoding="utf-8"))
-    index = faiss.read_index(str(FAISS_PATH))
-    with BM25_PATH.open("rb") as f:
+    id_map = json.loads((index_dir / "id_map.json").read_text(encoding="utf-8"))
+    index = faiss.read_index(str(index_dir / "vectors.faiss"))
+    with (index_dir / "bm25.pkl").open("rb") as f:
         bm25 = pickle.load(f)
-    return Resources(chunks=chunks, id_map=id_map, index=index, bm25=bm25)
+    return Resources(index_name=index_name, chunks=chunks, id_map=id_map, index=index, bm25=bm25)
 
 
 def _to_result(chunk_id: str, score: float, resources: Resources) -> dict:

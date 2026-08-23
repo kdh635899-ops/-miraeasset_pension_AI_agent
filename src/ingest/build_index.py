@@ -9,7 +9,8 @@
 - 키워드 인덱스: Kiwi 형태소 분석(src/retrieve/search.py의 tokenize, 도메인 사전 포함)
   + rank_bm25 BM25Okapi.
 
-실행: 프로젝트 루트에서 `python src/ingest/build_index.py`
+실행: 프로젝트 루트에서 `python src/ingest/build_index.py [index_name]`
+(index_name 생략 시 guide. product 인덱스는 `python src/ingest/build_index.py product`)
 """
 from __future__ import annotations
 
@@ -30,11 +31,12 @@ from kiwipiepy import Kiwi  # noqa: E402
 from rank_bm25 import BM25Okapi  # noqa: E402
 
 from clova.client import embed  # noqa: E402
-from retrieve.search import DOMAIN_TERMS, get_kiwi, tokenize  # noqa: E402
+from retrieve.search import DOMAIN_TERMS, _chunks_path, get_kiwi, tokenize  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-CHUNKS_PATH = ROOT / "data" / "chunks" / "chunks.jsonl"
-INDEX_DIR = ROOT / "data" / "index" / "guide"
+INDEX_NAME = sys.argv[1] if len(sys.argv) > 1 else "guide"
+CHUNKS_PATH = _chunks_path(INDEX_NAME)
+INDEX_DIR = ROOT / "data" / "index" / INDEX_NAME
 EMBED_CACHE_PATH = INDEX_DIR / "embeddings_cache.jsonl"
 FAISS_PATH = INDEX_DIR / "vectors.faiss"
 ID_MAP_PATH = INDEX_DIR / "id_map.json"

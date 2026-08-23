@@ -1,7 +1,9 @@
 """RAG Reasoning 호출 — Function calling 형식의 검색 증강 생성.
 
-tool은 우선 1개(안내문서 검색, guide)만 등록한다. 투자설명서(product) 인덱스는
-Phase 2-B에서 두 번째 tool로 추가할 예정.
+tool 이름(예: "search_guide", "search_product") → 검색 함수 매핑(search_fns)을 받아,
+모델이 호출한 tool 이름으로 올바른 검색 함수를 골라 실행한다. tools에는 등록돼
+있지만 search_fns에 없는 이름이 호출되면 예외를 던지지 않고 "도구 없음" 결과를
+tool 메시지로 돌려줘 모델이 스스로 복구하게 한다.
 
 공식 스펙 확인(2026-08-21, playwright로 https://api.ncloud-docs.com/docs/clovastudio-ragreasoning 확인):
 - Step 1: messages=[{"role":"user","content":질의}] → assistant가 toolCalls 반환 (content는 "")
@@ -48,6 +50,32 @@ GUIDE_TOOL = {
     },
 }
 
+# Phase 2-B 준비용 껍데기. 투자설명서 인덱스(product)가 아직 없는 동안은
+# pipeline.py가 "아직 준비되지 않음"을 반환하는 스텁 search_fn을 이 tool 이름에 매핑한다.
+PRODUCT_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "search_product",
+        "description": (
+            "개별 연금 상품(펀드)의 위험등급·판매클래스(수수료 구조)·총보수·수익률(1/2/3년)·"
+            "상품분류를 투자설명서에서 조회하는 도구입니다.\n"
+            "시장잔고(AUM/순자산총액)는 이 데이터셋에 존재하지 않으므로 조회할 수 없습니다 "
+            "— AUM을 묻는 질의는 이 도구로 확인 불가함을 답변에 명시하세요.\n"
+            "복합 질의는 쪼개서 여러 번 호출하세요."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "검색어. 사용자 질문을 검색에 적합하게 정제해서 입력하세요.",
+                }
+            },
+            "required": ["query"],
+        },
+    },
+}
+
 # search_fn(query) -> (인용 가능한 청크 목록, 재검색 제안어 목록)
 SearchFn = Callable[[str], tuple[list[dict], list[str]]]
 
@@ -73,11 +101,12 @@ class RagReasoningOutcome:
 
 def run_rag_reasoning(
     question: str,
-    search_fn: SearchFn,
+    search_fns: dict[str, SearchFn],
     tools: list[dict] | None = None,
     max_tokens: int = 2048,
 ) -> RagReasoningOutcome:
-    """search_fn을 tool 실행기로 삼아 RAG Reasoning의 Function calling 루프를 끝까지 돌린다.
+    """search_fns(tool 이름 → 검색 함수)를 tool 실행기로 삼아 RAG Reasoning의
+    Function calling 루프를 끝까지 돌린다.
 
     round 1은 문서의 "Step 1"(모델이 tool call 반환), round 2 이후는 "Step 2"
     (tool 결과를 되먹여 최종 답변 또는 추가 tool call)에 해당한다.
@@ -113,18 +142,28 @@ def run_rag_reasoning(
         })
 
         for call in result.tool_calls:
+            tool_name = call["function"]["name"]
             query = call["function"]["arguments"].get("query", question)
-            hits, suggested = search_fn(query)
+            search_fn = search_fns.get(tool_name)
+
+            if search_fn is None:
+                # 모델이 등록되지 않은 tool 이름을 호출한 경우 — 예외로 파이프라인을
+                # 죽이지 않고, 모델이 스스로 복구(다른 tool 재시도 등)할 수 있게 알려준다.
+                hits, suggested = [], []
+                content_obj: dict = {"error": f"'{tool_name}' 도구를 찾을 수 없습니다."}
+            else:
+                hits, suggested = search_fn(query)
+                # "#"이 포함된 원본 chunk_id를 그대로 넘기면 모델이 "#" 뒤 접미사를
+                # 태그 내용에 흘리는 현상이 실측됨 (docs/decisions.md #11) → safe id로 치환.
+                # 원본 chunk_id 복원은 tag_normalize.source_file_of()가 담당.
+                search_result = [{"id": safe_doc_id(h["chunk_id"]), "doc": h["text"]} for h in hits]
+                content_obj = {"search_result": search_result}
+                if not search_result and suggested:
+                    content_obj["suggested_queries"] = suggested
+
             tool_call_log.append(ToolCallRecord(
                 round=round_i, query=query, result_count=len(hits), suggested_queries=suggested,
             ))
-            # "#"이 포함된 원본 chunk_id를 그대로 넘기면 모델이 "#" 뒤 접미사를
-            # 태그 내용에 흘리는 현상이 실측됨 (docs/decisions.md #11) → safe id로 치환.
-            # 원본 chunk_id 복원은 tag_normalize.source_file_of()가 담당.
-            search_result = [{"id": safe_doc_id(h["chunk_id"]), "doc": h["text"]} for h in hits]
-            content_obj: dict = {"search_result": search_result}
-            if not search_result and suggested:
-                content_obj["suggested_queries"] = suggested
             messages.append({
                 "role": "tool",
                 "toolCallId": call["id"],
