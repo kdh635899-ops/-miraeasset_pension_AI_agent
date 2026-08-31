@@ -154,15 +154,23 @@ def run_rag_reasoning(
     search_fns: dict[str, SearchFn],
     tools: list[dict] | None = None,
     max_tokens: int = 2048,
+    system_prompt: str | None = None,
 ) -> RagReasoningOutcome:
     """search_fns(tool 이름 → 검색 함수)를 tool 실행기로 삼아 RAG Reasoning의
     Function calling 루프를 끝까지 돌린다.
 
     round 1은 문서의 "Step 1"(모델이 tool call 반환), round 2 이후는 "Step 2"
     (tool 결과를 되먹여 최종 답변 또는 추가 tool call)에 해당한다.
+
+    system_prompt는 기본 None(기존 동작 무변화) — #27/#28에서 system 메시지
+    개입(인용 형식 지시)이 오히려 악화시킨 전례가 있어, 실험 A/B용으로만
+    옵션 주입하고 검증 없이 production 기본값을 바꾸지 않는다.
     """
     tools = tools or [GUIDE_TOOL]
-    messages: list[dict] = [{"role": "user", "content": question}]
+    messages: list[dict] = []
+    if system_prompt:
+        messages.append({"role": "system", "content": system_prompt})
+    messages.append({"role": "user", "content": question})
     tool_call_log: list[ToolCallRecord] = []
     total_in = total_out = total_all = 0
     thinking_content = None

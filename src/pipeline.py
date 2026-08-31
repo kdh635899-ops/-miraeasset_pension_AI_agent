@@ -191,6 +191,7 @@ def run_pipeline(
     guide_resources: Resources,
     product_resources: Resources | None = None,
     top_k: int = TOP_K,
+    system_prompt: str | None = None,
 ) -> PipelineResult:
     reset_usage()
     retrieval_steps: list[RetrievalStep] = []
@@ -208,7 +209,9 @@ def run_pipeline(
         "lookup_fund": _make_fund_lookup_fn(retrieval_steps, all_cited),
     }
 
-    outcome = run_rag_reasoning(question, search_fns, tools=[GUIDE_TOOL, PRODUCT_TOOL, LOOKUP_FUND_TOOL])
+    outcome = run_rag_reasoning(
+        question, search_fns, tools=[GUIDE_TOOL, PRODUCT_TOOL, LOOKUP_FUND_TOOL], system_prompt=system_prompt
+    )
 
     usage = get_usage()
 

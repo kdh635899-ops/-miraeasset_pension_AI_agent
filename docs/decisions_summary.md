@@ -30,6 +30,7 @@
 * `tagged_ids=∅ → L2 통과`는 임시 정책 — 실측 4건(T-001/003/027/029) 전부 내용이 정확·정책부합이라 폐기 시 순손실, 당장 변경하지 않음 → #49
 * formal(비어있지 않음) vs substantive(coarse, 실질 충족) 지표 분리, retrieved/cited 커버리지 분리 측정 → #42, #44, #46
 * `expected_source_all_of` 도입 — any_of만으로는 복합질의 하위요구사항 부분누락(T-012류)이 은폐됨 → #45
+* 리랭커 citedDocuments=0건 + hybrid 후보 존재 시에만 top-3 그대로 노출하는 폴백 채택(T-012 targeted regression 통과, lookup_fund 경로는 미적용) → #58
 
 ## 기각·보류된 접근 (근거 없이 반복 금지)
 
@@ -39,6 +40,7 @@
 * Dynamic Stopping(hard cap 확장) → #39(최초 GO, 복합질의 한정) → #40, #41 / NO-GO로 최종 정정(지표 혼동·원인 오분류 확인)
 * literal_placeholder 복구 → #29, #30 / NO-GO: 다중 인용 시 경계 모호, 세탁 위험 실증
 * toolChoice 가설 A(none/auto) → #50 / PENDING: 429·표본부족으로 판정 보류, 재실험 설계만 완료(#51), 미실행
+* 조건부 추천 정책(§2-마) system 메시지 주입 → #59 / NO-GO: 목표 효과("?" 역질문) 8회 중 0회, 무관 문항(T-025) 회귀 신호(n=1)
 
 ## 미해결
 
@@ -49,11 +51,12 @@
 * toolChoice 가설 A 재실험(#51 스크립트만 작성, 미실행) → 배포 후 실행 대상
 * `thinking_content` 라운드별 미보존(마지막 값만 덮어써 저장, `rag_reasoning.py:176`) → #52, 진단 인프라 한계로 식별, 배포 후 로깅 개선 후보(우선순위 낮음 — 진단 능력 개선이지 직접적 정확도 개선은 아님)
 
-### 다음 작업 우선순위 (#55 갱신)
+### 다음 작업 우선순위 (#59 갱신)
 
-1. **T-012 reranker 0건의 내부 원인 실측(1024측·4095측 모두 완료)** — #53으로 doc55 청크가 reranker input까지 실제 도달했음은 청크 단위로 확정됐고("input 도달 여부" 미확인 해소), #54로 1024 조건에서 output-cap truncation 가설이 관찰과 부합하지 않는다는 보조 증거를 확보했다(4/4 동일 재현, `output_tokens=90`, 정상 종결). #55로 4095 조건 3회를 추가 실행해 maxTokens parameter-effect 가설도 "이 표본에서는 지지 근거 없음"으로 판정 완료 — citedDocuments=0건이 1024·4095 양쪽에서 동일하게 재현됐다(일반화 금지, 표본 한계 명시). T-012 reranker 0건의 근본 원인(리랭커가 reasoning을 반환하지 않아 로그만으로 내부 원인 미확정)은 여전히 미해결이나, maxTokens는 원인 후보에서 사실상 배제됐다. production 코드 변경 없음. 다음 조사 방향이 필요하면 새 가설부터 세울 것 — 이번 라운드에서 표본 확대나 조건 추가는 하지 않는다.
-2. **T-011 query decomposition A/B** — T-012와 별도 문제로 다룰 것(원인 계층이 다름). tool description 개입은 소규모 실험(#51 payload-capture 방식) 전제, 실측 없이 채택 금지.
-3. **`thinking_content` 라운드별 보존** — 진단 능력 개선이지 직접적 정확도 개선은 아님, 우선순위 낮음.
+1. ~~T-012 reranker 0건 폴백~~ — **완료(#58)**: hybrid 후보 존재 시에만 top-3 노출하는 폴백 구현·채택. targeted regression(T-012 5회 반복, T-021/023/028/029/031) 회귀 없음 확인.
+2. ~~조건부 추천 정책 system 메시지~~ — **NO-GO(#59)**: 목표 효과 0/8, T-025 회귀 신호. 문구 재튜닝 반복 금지, 카테고리 자체를 이번 라운드 후보에서 제외.
+3. **T-011 query decomposition A/B** — T-012와 별도 문제로 다룰 것(원인 계층이 다름). tool description 개입은 소규모 실험(#51 payload-capture 방식) 전제, 실측 없이 채택 금지. `run_rag_reasoning(system_prompt=...)` 배선은 #59에서 이미 완료돼 재사용 가능.
+4. **`thinking_content` 라운드별 보존** — 진단 능력 개선이지 직접적 정확도 개선은 아님, 우선순위 낮음.
 
 ## 배포
 
