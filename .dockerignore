@@ -1,0 +1,31 @@
+# 비밀값 — build context에는 COPY 여부와 무관하게 포함되므로 반드시 제외
+.env
+.env.*
+*.key
+
+# VCS / 캐시 / 임시
+.git
+.gitignore
+__pycache__/
+*.pyc
+venv/
+.venv/
+.DS_Store
+.shrimp/
+.playwright-mcp/
+tests/results/
+scratch_*
+
+# 문서 — 런타임에 불필요 (README.md는 루트 파일이라 이 패턴에 안 걸림)
+docs/
+
+# data/ 원본·빌드산출물 중 런타임에 쓰이지 않는 부분만 제외.
+# (data/ 자체를 통째로 막지 않는다 — 그러면 아래 COPY data/ data/ 가 실패한다.
+#  런타임에 필요한 나머지: data/chunks/, data/index/*/{bm25.pkl,id_map.json,vectors.faiss,chunks.jsonl},
+#  data/parsed_product/ 는 이 패턴들에 안 걸려 그대로 build context에 남는다.)
+data/투자설명서/
+data/docs/
+data/parsed/
+data/index/*/embeddings_cache.jsonl
+data/index/*/_chunk_report.md
+data/duplicate_groups.json

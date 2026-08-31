@@ -488,12 +488,48 @@ def extract_returns(page_text: str) -> tuple[list[str], dict, list[str]]:
 
 # ----------------------------------------------------- fund_name (참고용, 5축 아님) ----
 
-FUND_NAME_RE = re.compile(r"\n([^\n]{4,60}\([^\n)]{1,10}\))\s*\(\d+\)\s*\n<요약정보>")
+# 1순위(summary_anchor): 미래에셋 전용 <요약정보> 서식. 실측 24/100 전부 미래에셋.
+FUND_NAME_RE = re.compile(r"\n([^\n]{4,60}\([^\n)]{1,10}\))\s*\([A-Za-z0-9]+\)\s*\n<요약정보>")
+
+# 2순위(fallback_1): "(이) 투자설명서는 X에 (자세한) 내용을 담고 있습니다" — 발행사·서식에
+# 무관하게 전수(100/100) 표준 공시 문구. "이"/"자세한"은 문서마다 생략되기도 한다
+# (실측: 신한자산운용 계열은 "자세한" 없이 "내용을 담고 있습니다"만 씀,
+# KR5113420013은 "이"가 누락된 채 "투자설명서는"으로 시작).
+FUND_NAME_FALLBACK1_RE = re.compile(r"투자설명서는(.+?)에대한(?:자세한)?내용을담고있습니다")
+
+# 3순위(fallback_2): "집합투자기구명칭 X 집합투자업자명칭" — fallback_1 문구 자체가 표지
+# 레이아웃 손상으로 텍스트 추출 순서가 뒤섞여 사라진 소수 문서(실측: 우리자산운용 2건,
+# KR5118420006/KR5118420062 — PDF 표지가 표 셀 단위로 조각나 추출됨)를 위한 최후 수단.
+FUND_NAME_FALLBACK2_RE = re.compile(r"집합투자기구명칭(.+?)집합투자업자명칭")
 
 
-def extract_fund_name(full_text: str) -> str | None:
+def extract_fund_name(full_text: str) -> tuple[str | None, str | None]:
+    """펀드명(참고용, 5축 아님) 추출. 반환: (fund_name, fund_name_source).
+
+    ⚠️ fund_name_source는 data/parsed_product/*.json 내부 산출물 전용 디버깅 메타데이터다.
+    API 응답(5개 필드)에는 절대 노출하지 않는다.
+    """
     m = FUND_NAME_RE.search(full_text)
-    return m.group(1).strip() if m else None
+    if m:
+        return m.group(1).strip(), "summary_anchor"
+
+    norm, idx_map = _strip_ws_with_map(full_text)
+
+    def _snippet(mm: re.Match) -> str:
+        start = idx_map[mm.start(1)]
+        end = idx_map[mm.end(1) - 1] + 1
+        raw = full_text[start:end]
+        return re.sub(r"\s+", " ", raw).strip()
+
+    m1 = FUND_NAME_FALLBACK1_RE.search(norm)
+    if m1:
+        return _snippet(m1), "fallback_1"
+
+    m2 = FUND_NAME_FALLBACK2_RE.search(norm)
+    if m2:
+        return _snippet(m2), "fallback_2"
+
+    return None, None
 
 
 # --------------------------------------------------------- main ----
@@ -505,7 +541,7 @@ def parse_prospectus(path: Path) -> dict:
 
     risk_grade = extract_risk_grade(full_text)
     category = extract_category(doc)
-    fund_name = extract_fund_name(full_text)
+    fund_name, fund_name_source = extract_fund_name(full_text)
 
     fee_page = _find_page_text(doc, must=["클래스 종류", "1,000만원 투자시"])
     fees, fee_flags = extract_fees(fee_page) if fee_page else ({}, ["fees: 총보수 표 페이지 미발견"])
@@ -555,6 +591,7 @@ def parse_prospectus(path: Path) -> dict:
         "isin": isin,
         "source_file": path.name,
         "fund_name": fund_name,
+        "fund_name_source": fund_name_source,  # 내부 산출물 전용 — API 응답(5개 필드)에 노출 금지
         "risk_grade": risk_grade,
         "classes": sorted(set(classes)),
         "fees": fees,
@@ -565,10 +602,10 @@ def parse_prospectus(path: Path) -> dict:
     }
 
 
-def parse_samples() -> list[dict]:
+def _parse_isins(isins: list[str]) -> list[dict]:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     results = []
-    for isin in SAMPLE_ISINS:
+    for isin in isins:
         path = PROSPECTUS_DIR / isin / f"R2_{isin}.pdf"
         try:
             result = parse_prospectus(path)
@@ -577,6 +614,7 @@ def parse_samples() -> list[dict]:
                 "isin": isin,
                 "source_file": path.name,
                 "fund_name": None,
+                "fund_name_source": None,
                 "risk_grade": {"value": None, "raw": None, "note": None},
                 "classes": [],
                 "fees": {},
@@ -592,6 +630,33 @@ def parse_samples() -> list[dict]:
     return results
 
 
+def parse_samples() -> list[dict]:
+    return _parse_isins(SAMPLE_ISINS)
+
+
+def parse_all() -> list[dict]:
+    """data/투자설명서/ 전체 ISIN 대상 실행 (decisions.md #18 100건 실측과 동일한 대상 집합)."""
+    isins = sorted(p.name for p in PROSPECTUS_DIR.iterdir() if p.is_dir())
+    return _parse_isins(isins)
+
+
+def _demo() -> None:
+    """extract_fund_name() 폴백 체인 자체 검증 (합성 텍스트, 실데이터 회귀는 scripts/test_pipeline.py)."""
+    # 1순위: summary_anchor
+    assert extract_fund_name("머리말\n테스트펀드(주식) (123456)\n<요약정보>\n본문") == ("테스트펀드(주식)", "summary_anchor")
+    # 2순위 fallback_1: 표준 문구, "이"/"자세한" 정상 포함
+    assert extract_fund_name("이 투자설명서는 가나다펀드[채권]에 대한 자세한 내용을 담고 있습니다.") == ("가나다펀드[채권]", "fallback_1")
+    # fallback_1: "이" 생략(실측 KR5113420013)
+    assert extract_fund_name("투자설명서는 라마바펀드(주식)에 대한 자세한 내용을 담고 있습니다.") == ("라마바펀드(주식)", "fallback_1")
+    # fallback_1: "자세한" 생략(실측 신한자산운용 계열)
+    assert extract_fund_name("이 투자설명서는 사아자펀드[채권]에 대한 내용을 담고 있습니다.") == ("사아자펀드[채권]", "fallback_1")
+    # 3순위 fallback_2: fallback_1 문구 자체가 없는 경우(실측 우리자산운용 표지 손상 2건)
+    assert extract_fund_name("집합투자기구명칭 차카타펀드(채권) 집합투자업자명칭 어느자산운용") == ("차카타펀드(채권)", "fallback_2")
+    # 전부 실패
+    assert extract_fund_name("아무 관련 없는 본문") == (None, None)
+    print("ok (fund_name 폴백 체인 자체 검증 — 실데이터 100건 검증은 scripts/test_pipeline.py에서)")
+
+
 def main():
     results = parse_samples()
     print(f"파싱 완료: {len(results)}건 -> {OUT_DIR}")
@@ -605,4 +670,5 @@ def main():
 
 
 if __name__ == "__main__":
+    _demo()
     main()

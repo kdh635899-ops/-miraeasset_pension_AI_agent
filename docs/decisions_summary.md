@@ -1,0 +1,67 @@
+# 의사결정 요약
+
+현재 유효한 설계 상태만 추린 요약. 상세 근거·실측 데이터는 각 항목 뒤의 원본 번호로
+`docs/decisions.md`(append-only 원장, 번호 불변)에서 찾을 것.
+
+## 아키텍처
+
+* 멀티에이전트 미채택, 단일 파이프라인 + 역할별 모듈 → #1
+* 인덱스 이원화 (안내문서 / 투자설명서) → #2
+* 투자설명서 5축 구조화 테이블을 텍스트 인덱스와 별도로 유지 → #3
+* 하이브리드 검색(BM25+벡터, RRF k=60) + Kiwi 도메인 사전 + FAISS + CLOVA Embedding V2 → #7, #8, #9, #10
+* `lookup_fund`(정확 매칭)를 `search_product`(의미 검색)와 분리 신설, match_type/query_span/conflict_with로 충돌 랭킹 → #20, #22
+* RAG Reasoning에 "답변 전용 라운드"(`_finalize_answer`, tool_choice=none) 도입 — tool-call 소진/근거 확보 후 빈 답변 통합 처리 → #33
+
+## 데이터 사실
+
+* 6축 → 5축 축소, AUM은 데이터셋에 부재(0/100) → #4
+* 위치 기반 파싱 금지, 전체 텍스트 패턴매칭만 유효(94/100 vs 45/100) → #6
+* docx 청킹은 `run.bold` 휴리스틱 사용(Heading 스타일 0개) → #5
+* 5축 최종 도달점: 위험등급 99, 상품분류 96, 총보수 82, 클래스 완전18+부분72, 수익률 완전47+부분29 → #18
+* fund_name은 폴백 체인(summary_anchor/fallback_1/fallback_2)으로 100/100 확보 → #21
+* 안내문서 내 "종합과세 기준금액" 1,200만원/1,500만원 혼재(문서 vintage 차이 추정, 미확정) → #31
+* 원문 산술오류(148만5천만원 오타)는 원문 보존 + 태그 밖 계산근거 부기. 주최측도 "팀 설계판단 영역"으로 확인 → #12, #13, #26
+
+## 검증 계층
+
+* L0(빈 답변) / L1(산술 재계산) / L1.5(잘림 감지 + 재시도 1회) / L2(인용 태그 ⊆ citedDocuments) → #13, #19, #24
+* finalize(답변 전용 라운드)는 verify가 아닌 generation 계층에서 처리 — 검증은 텍스트를 만들지 않는다는 불변식 유지 → #33, #48
+* malformed citation 중 XML속성형·`>`누락형만 deterministic 복구(allowlist 정확일치 3조건 전부 충족 시). literal_placeholder는 다중 인용 시 경계 모호로 복구 대상에서 제외 → #29, #30
+* `tagged_ids=∅ → L2 통과`는 임시 정책 — 실측 4건(T-001/003/027/029) 전부 내용이 정확·정책부합이라 폐기 시 순손실, 당장 변경하지 않음 → #49
+* formal(비어있지 않음) vs substantive(coarse, 실질 충족) 지표 분리, retrieved/cited 커버리지 분리 측정 → #42, #44, #46
+* `expected_source_all_of` 도입 — any_of만으로는 복합질의 하위요구사항 부분누락(T-012류)이 은폐됨 → #45
+
+## 기각·보류된 접근 (근거 없이 반복 금지)
+
+* citation 형식 명시 지시(id 형태 변경, system 메시지 추가) → #27, #28 / NO-GO: 실측상 invalid_citation 악화(62.5%→75%, 0%→75%)
+* 재시도(resampling)로 malformed citation 복구 → #25, #30 / NO-GO: 동일 messages 재샘플링 0/8 복구
+* seed 고정 → #38 / NO-GO: 변동성 감소 근거 없음(역전 사례 존재)
+* Dynamic Stopping(hard cap 확장) → #39(최초 GO, 복합질의 한정) → #40, #41 / NO-GO로 최종 정정(지표 혼동·원인 오분류 확인)
+* literal_placeholder 복구 → #29, #30 / NO-GO: 다중 인용 시 경계 모호, 세탁 위험 실증
+* toolChoice 가설 A(none/auto) → #50 / PENDING: 429·표본부족으로 판정 보류, 재실험 설계만 완료(#51), 미실행
+
+## 미해결
+
+* finalize_omission(무태그 답변, [A][C] 경로 100% 집중) → #48, #49, 배포 후 toolChoice 구조실험(#51) 재검토 대상
+* 복합질의 하위요구사항 부분누락(쿼리 분해 문제, T-011/T-012) — **T-011과 T-012는 동일 원인이 아님** → #40, #48, **#52로 재정리: T-011은 이번 실행 1건 한정 query_formulation 판정(일반 HCX 메커니즘으로 확정된 것 아님) · T-012 round1·2는 reranker 출력(citedDocuments) 0건이 로그로 직접 확인되어 `reranker_drop`으로 재분류(구 `queried_zero` 정정, raw candidate에는 doc55 존재) · T-012 round3은 `requirement_not_queried`.** **#53으로 청크 단위 확정: doc55의 "의무이전" 청크(#c1/#c11/#c19/#c21, 원문 대조로 관련성 확인)가 raw candidate뿐 아니라 reranker input에도 실제로 도달했음을 확인(dropped_count=0, pipeline.py에 RRF 이후 별도 merge/slicing 단계 없음) → 판정 (c) 확정(관련 청크가 reranker input에 있었는데도 output 0건). 핵심 결론: retrieval은 근거를 확보했고 reranker input에도 전달됐으나 output에서 사라졌다 — 이 두 라운드에 한해 청킹/retrieval을 뜯어고칠 이유는 없다. 같은 실행 round3(doc41 포함 5건 인용 성공)과의 대조는 "결합형 질의 → 항상 0건"이라는 결정론적 설명의 반례일 뿐, HCX 비결정성상 결합형 질의가 확률적 요인인지까지는 판단 불가 — 내부 원인은 리랭커가 reasoning을 반환하지 않아 로그만으로 확정 불가(가설: max_tokens=1024 출력절단, 미검증).** **#54로 1024측 실측: historical payload 재현 4/4 동일 출력(`output_tokens=90`, 상한 1024와 934 토큰 차이, 문장 정상 종결, 인용 태그 자체가 미생성) — output-cap truncation 가설은 이번 관찰과 부합하지 않는 방향의 강한 보조 증거 확보(단, `finish_reason` 미확인으로 기각 단정은 아님). maxTokens parameter-effect 가설은 4095 조건 429로 표본 0건이라 판정 보류(미검증) 유지. 동일 payload+maxTokens=1024 조건에서 4/4 재현성 확보(단, HCX 결정론 일반화는 금지).** **#55로 4095측 실측 완료: 4095 조건 3회 전부 citedDocuments=0건, output_tokens=90, 생성 텍스트가 1024 조건과 바이트 단위로 동일 → 이 frozen payload·이 표본(1024 4회+4095 3회)에서는 maxTokens parameter-effect 가설을 지지하는 근거 없음(일반화 금지, 표본 3회 한계 명시). production `max_tokens=1024` 기본값은 이번 라운드에서 변경하지 않음.** 국소 수정 0건(원인 미특정으로 "명백한 버그" 조건 불성립). 원인이 서로 다른 계층(쿼리 작성 vs reranker candidate 보존)이라 tool-description 단일 처방으로 묶지 않음 — 아래 우선순위 1·2로 분리
+* literal_placeholder 재발(T-020, 기존 한계) → #25, #29, #30, #48, 새 결함 아님·미해결 유지
+* 검색 0건: non-engagement(T-031)와 집계 기능 부재(T-034, "전체 중 최고"는 스펙 밖) → #47, 국소 수정 없음
+* toolChoice 가설 A 재실험(#51 스크립트만 작성, 미실행) → 배포 후 실행 대상
+* `thinking_content` 라운드별 미보존(마지막 값만 덮어써 저장, `rag_reasoning.py:176`) → #52, 진단 인프라 한계로 식별, 배포 후 로깅 개선 후보(우선순위 낮음 — 진단 능력 개선이지 직접적 정확도 개선은 아님)
+
+### 다음 작업 우선순위 (#55 갱신)
+
+1. **T-012 reranker 0건의 내부 원인 실측(1024측·4095측 모두 완료)** — #53으로 doc55 청크가 reranker input까지 실제 도달했음은 청크 단위로 확정됐고("input 도달 여부" 미확인 해소), #54로 1024 조건에서 output-cap truncation 가설이 관찰과 부합하지 않는다는 보조 증거를 확보했다(4/4 동일 재현, `output_tokens=90`, 정상 종결). #55로 4095 조건 3회를 추가 실행해 maxTokens parameter-effect 가설도 "이 표본에서는 지지 근거 없음"으로 판정 완료 — citedDocuments=0건이 1024·4095 양쪽에서 동일하게 재현됐다(일반화 금지, 표본 한계 명시). T-012 reranker 0건의 근본 원인(리랭커가 reasoning을 반환하지 않아 로그만으로 내부 원인 미확정)은 여전히 미해결이나, maxTokens는 원인 후보에서 사실상 배제됐다. production 코드 변경 없음. 다음 조사 방향이 필요하면 새 가설부터 세울 것 — 이번 라운드에서 표본 확대나 조건 추가는 하지 않는다.
+2. **T-011 query decomposition A/B** — T-012와 별도 문제로 다룰 것(원인 계층이 다름). tool description 개입은 소규모 실험(#51 payload-capture 방식) 전제, 실측 없이 채택 금지.
+3. **`thinking_content` 라운드별 보존** — 진단 능력 개선이지 직접적 정확도 개선은 아님, 우선순위 낮음.
+
+## 배포
+
+* 기동 시점에 필수 환경변수 6개·인덱스 파일 8개 존재를 검증, 누락 시 fail-fast 종료(값은 로그에 남기지 않음) — 조용한 `.env` 누락이 200+SAFE_FALLBACK으로 감춰져 평가 중 전 문항 0점을 아무도 못 알아채는 상황 방지 → #56
+* Dockerfile 베이스 이미지는 patch 버전까지 고정(`python:3.14.7-slim-bookworm`, Docker Hub 태그 실존 확인) — 제출물 재현성 → #57
+* faiss-cpu/kiwipiepy/pymupdf는 abi3 manylinux wheel(3.14 전용 아님), numpy만 cp314 전용 wheel — "cp314 전용 wheel 전부 존재"는 부정확한 표현이었음, 결론(3.14 유지)엔 영향 없음 → #57
+
+## 갱신 규칙
+
+`decisions.md`에 새 결정이 추가되어 위 상태가 바뀌면 이 파일도 함께 갱신한다.
+원본 decision 번호는 절대 재사용·재정리하지 않는다.

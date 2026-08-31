@@ -25,12 +25,23 @@ from generate.rag_reasoning import (  # noqa: E402
     ToolCallRecord,
     run_rag_reasoning,
 )
+from retrieve.fund_lookup import LOOKUP_FUND_TOOL, lookup_fund  # noqa: E402
 from retrieve.rerank import RerankOutcome, cited_chunks, rerank_search_results  # noqa: E402
 from retrieve.search import Resources, hybrid_search, load_resources  # noqa: E402
+from verify import SAFE_FALLBACK, verify_answer  # noqa: E402
 from verify.l1_arithmetic import ArithmeticAnnotation, annotate_arithmetic  # noqa: E402
-from verify.tag_normalize import normalize_answer_tags  # noqa: E402
+from verify.tag_normalize import (  # noqa: E402
+    TagRecovery,
+    cited_source_files,
+    normalize_answer_tags,
+    recover_malformed_tags,
+)
 
 TOP_K = 20
+# 리랭커가 citedDocuments=0건을 반환했지만 hybrid 후보는 있을 때, 상위 N개를 그대로
+# 노출하는 폴백(decisions.md #53~55 T-012 reranker_drop, 프로젝트 지침 후보 ②).
+# 리랭커 내부 원인(reasoning 미제공)은 미상 — top_n은 임의값, 회귀 확인되면 조정.
+RERANKER_FALLBACK_TOP_N = 3
 
 # 프로젝트 지침 단가표 (1,000 토큰당, 원)
 PRICE_PER_1K_KRW = {
@@ -49,6 +60,7 @@ class RetrievalStep:
     cited_documents: list[dict]
     suggested_queries: list[str]
     dropped_count: int
+    fallback_used: bool = False  # 리랭커 0건 폴백(RERANKER_FALLBACK_TOP_N) 발동 여부
 
 
 @dataclass
@@ -59,6 +71,12 @@ class PipelineResult:
     thinking_content: str | None  # think_trace 재료
     retrieval_steps: list[RetrievalStep]  # think_trace 재료
     arithmetic_annotations: list[ArithmeticAnnotation]  # think_trace 재료 (L1 산술 재검증)
+    tag_recovery_log: list[TagRecovery]  # think_trace 재료 (malformed 태그 복구 시도 기록)
+    verify_summary: str  # think_trace 재료 (L0/L2 판정 요약 1줄 — 모델 CoT 아님)
+    retry_note: str | None  # think_trace 재료 (응답 잘림 감지·재시도 결과 — 근거 부족과 구분)
+    # 집계용 구조화 실패 상태(프로젝트 지침 B-1). None이면 실패 없음. 외부 API 5개 필드
+    # 스키마에는 노출하지 않는다 — tests/results 등 내부 산출물 전용.
+    failure_reason: str | None
     tool_call_log: list[ToolCallRecord]
     rounds_used: int
     token_usage: dict[str, dict[str, int]]
@@ -80,6 +98,23 @@ def estimate_cost(usage: dict[str, dict[str, int]]) -> dict[str, float]:
     return cost
 
 
+def _apply_reranker_fallback(
+    hybrid_results: list[dict],
+    hits: list[dict],
+    cited_documents: list[dict],
+) -> tuple[list[dict], list[dict], bool]:
+    """리랭커가 0건을 반환했지만 hybrid 후보가 있으면 상위 N개를 그대로 노출한다.
+
+    hybrid_results가 애초에 비어 있으면(진짜 무관 질의) 발동하지 않는다 —
+    "리랭커가 있는 후보를 버렸다"는 경우에만 적용 범위를 좁힌다.
+    """
+    if hits or not hybrid_results:
+        return hits, cited_documents, False
+    top_n = hybrid_results[:RERANKER_FALLBACK_TOP_N]
+    fallback_cited = [{"id": r["chunk_id"], "doc": r["text"]} for r in top_n]
+    return top_n, fallback_cited, True
+
+
 def _make_search_fn(
     resources: Resources,
     top_k: int,
@@ -91,21 +126,50 @@ def _make_search_fn(
     def search_fn(query: str) -> tuple[list[dict], list[str]]:
         hybrid_results = hybrid_search(query, resources, top_k)
         outcome: RerankOutcome = rerank_search_results(query, hybrid_results)
-        hits = cited_chunks(hybrid_results, outcome)
+        hits, cited_documents, fallback_used = _apply_reranker_fallback(
+            hybrid_results, cited_chunks(hybrid_results, outcome), outcome.cited_documents
+        )
 
         retrieval_steps.append(RetrievalStep(
             index_name=resources.index_name,
             query=query,
             hybrid_chunk_ids=[r["chunk_id"] for r in hybrid_results],
-            cited_documents=outcome.cited_documents,
+            cited_documents=cited_documents,
             suggested_queries=outcome.suggested_queries,
             dropped_count=outcome.dropped_count,
+            fallback_used=fallback_used,
         ))
-        for d in outcome.cited_documents:
+        for d in cited_documents:
             all_cited[d["id"]] = d
         return hits, outcome.suggested_queries
 
     return search_fn
+
+
+def _make_fund_lookup_fn(
+    retrieval_steps: list[RetrievalStep],
+    all_cited: dict[str, dict],
+) -> SearchFn:
+    """lookup_fund()(정확 매칭, data/parsed_product/*.json 기반)를 감싸 retrieval_steps/
+    all_cited에 기록한다. 리랭커를 거치지 않으므로 찾은 상품 전부가 곧 인용 대상이다
+    (search_fn과 달리 하위 필터링 단계가 없음)."""
+    def fund_lookup_fn(query: str) -> tuple[list[dict], list[str]]:
+        hits, suggested = lookup_fund(query)
+        cited = [{"id": h["chunk_id"], "doc": h["text"]} for h in hits]
+
+        retrieval_steps.append(RetrievalStep(
+            index_name="product_exact",
+            query=query,
+            hybrid_chunk_ids=[h["chunk_id"] for h in hits],
+            cited_documents=cited,
+            suggested_queries=suggested,
+            dropped_count=0,
+        ))
+        for d in cited:
+            all_cited[d["id"]] = d
+        return hits, suggested
+
+    return fund_lookup_fn
 
 
 def _product_not_ready_fn(query: str) -> tuple[list[dict], list[str]]:
@@ -139,16 +203,60 @@ def run_pipeline(
             if product_resources is not None
             else _product_not_ready_fn
         ),
+        # lookup_fund는 FAISS/BM25 인덱스가 아니라 data/parsed_product/*.json을 직접
+        # 읽으므로 product_resources 준비 여부와 무관하게 항상 등록한다.
+        "lookup_fund": _make_fund_lookup_fn(retrieval_steps, all_cited),
     }
 
-    outcome = run_rag_reasoning(question, search_fns, tools=[GUIDE_TOOL, PRODUCT_TOOL])
+    outcome = run_rag_reasoning(question, search_fns, tools=[GUIDE_TOOL, PRODUCT_TOOL, LOOKUP_FUND_TOOL])
 
     usage = get_usage()
-    normalized_answer = normalize_answer_tags(outcome.answer)
+
+    if outcome.truncated:
+        # 재시도 1회까지 소진하고도 응답이 잘렸거나 태그가 손상됨 — 부분 답변은
+        # 결론·인용 태그가 함께 소실될 수 있어 쓰지 않는다(잘림과 근거 부족을 구분해
+        # 기록: L2 실패가 아니라 "잘림"이 원인임을 verify_summary에 명시한다).
+        return PipelineResult(
+            question=question,
+            answer=SAFE_FALLBACK,
+            cited_documents=list(all_cited.values()),
+            thinking_content=outcome.thinking_content,
+            retrieval_steps=retrieval_steps,
+            arithmetic_annotations=[],
+            tag_recovery_log=[],
+            verify_summary=f"L1.5 실패({outcome.retry_note}) → SAFE_FALLBACK 대체",
+            retry_note=outcome.retry_note,
+            failure_reason=outcome.failure_reason or "truncated",
+            tool_call_log=outcome.tool_call_log,
+            rounds_used=outcome.rounds_used,
+            token_usage=usage,
+            cost_krw=estimate_cost(usage),
+        )
+
+    # cited_source_files()로 all_cited를 답변 태그와 같은 granularity(원본 파일명)로
+    # 맞춘 allowlist. 아래 태그 복구(recover_malformed_tags)와 최종 L2(verify_answer)가
+    # 동일한 allowlist를 공유해야 한다(docs/decisions.md #19).
+    cited_ids = cited_source_files(list(all_cited.values()))
+    # malformed 태그 복구(docs/decisions.md #29~#30) — L2를 우회하지 않는 L2 이전의
+    # 보수적 정규화. normalize_answer_tags()보다 먼저 호출해야 한다: XML 속성형/">"
+    # 누락형 둘 다 기존 TAG_RE에도 우연히 매칭돼(태그명 자리에 "doc"나 'id="..."'가
+    # 그대로 들어가) normalize_answer_tags()가 원본 ID를 복원하지 못한 채 지나친다.
+    recovered_answer, tag_recovery_log = recover_malformed_tags(outcome.answer, cited_ids)
+    normalized_answer = normalize_answer_tags(recovered_answer)
     # 근거 문서 자체의 산술 오류(docs/decisions.md #12)가 인용 태그를 타고 전파되는
     # 것을 막기 위해, 태그 정규화가 끝난 뒤 계산식을 재검증해 필요 시 태그 밖에
     # 계산 근거를 덧붙인다(docs/decisions.md #13).
-    final_answer, arithmetic_annotations = annotate_arithmetic(normalized_answer)
+    arithmetic_answer, arithmetic_annotations = annotate_arithmetic(normalized_answer)
+    # L0(빈 답변)/L2(근거성) 검증 — 복구 후에도 근거 없는 인용이나 근거 0건이면
+    # SAFE_FALLBACK으로 대체한다(docs/decisions.md #19).
+    final_answer, verify_summary = verify_answer(arithmetic_answer, cited_ids)
+    # L0/L2가 SAFE_FALLBACK으로 대체했다면 RAG Reasoning 층의 사유(있다면)를 우선하고,
+    # 없으면 검증 층 자체의 실패("근거 없음"/"근거에 없는 인용")로 기록한다. 과도한
+    # 세분화를 피하기 위해 L0/L2를 하나의 값("verification_failed")으로 묶는다.
+    failure_reason = outcome.failure_reason
+    if failure_reason is None and ("L0 실패" in verify_summary or "L2 실패" in verify_summary):
+        failure_reason = "verification_failed"
+
     return PipelineResult(
         question=question,
         answer=final_answer,
@@ -156,6 +264,10 @@ def run_pipeline(
         thinking_content=outcome.thinking_content,
         retrieval_steps=retrieval_steps,
         arithmetic_annotations=arithmetic_annotations,
+        tag_recovery_log=tag_recovery_log,
+        verify_summary=verify_summary,
+        retry_note=outcome.retry_note,
+        failure_reason=failure_reason,
         tool_call_log=outcome.tool_call_log,
         rounds_used=outcome.rounds_used,
         token_usage=usage,
