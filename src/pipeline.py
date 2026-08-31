@@ -38,10 +38,6 @@ from verify.tag_normalize import (  # noqa: E402
 )
 
 TOP_K = 20
-# 리랭커가 citedDocuments=0건을 반환했지만 hybrid 후보는 있을 때, 상위 N개를 그대로
-# 노출하는 폴백(decisions.md #53~55 T-012 reranker_drop, 프로젝트 지침 후보 ②).
-# 리랭커 내부 원인(reasoning 미제공)은 미상 — top_n은 임의값, 회귀 확인되면 조정.
-RERANKER_FALLBACK_TOP_N = 3
 
 # 프로젝트 지침 단가표 (1,000 토큰당, 원)
 PRICE_PER_1K_KRW = {
@@ -60,7 +56,6 @@ class RetrievalStep:
     cited_documents: list[dict]
     suggested_queries: list[str]
     dropped_count: int
-    fallback_used: bool = False  # 리랭커 0건 폴백(RERANKER_FALLBACK_TOP_N) 발동 여부
 
 
 @dataclass
@@ -98,23 +93,6 @@ def estimate_cost(usage: dict[str, dict[str, int]]) -> dict[str, float]:
     return cost
 
 
-def _apply_reranker_fallback(
-    hybrid_results: list[dict],
-    hits: list[dict],
-    cited_documents: list[dict],
-) -> tuple[list[dict], list[dict], bool]:
-    """리랭커가 0건을 반환했지만 hybrid 후보가 있으면 상위 N개를 그대로 노출한다.
-
-    hybrid_results가 애초에 비어 있으면(진짜 무관 질의) 발동하지 않는다 —
-    "리랭커가 있는 후보를 버렸다"는 경우에만 적용 범위를 좁힌다.
-    """
-    if hits or not hybrid_results:
-        return hits, cited_documents, False
-    top_n = hybrid_results[:RERANKER_FALLBACK_TOP_N]
-    fallback_cited = [{"id": r["chunk_id"], "doc": r["text"]} for r in top_n]
-    return top_n, fallback_cited, True
-
-
 def _make_search_fn(
     resources: Resources,
     top_k: int,
@@ -126,20 +104,17 @@ def _make_search_fn(
     def search_fn(query: str) -> tuple[list[dict], list[str]]:
         hybrid_results = hybrid_search(query, resources, top_k)
         outcome: RerankOutcome = rerank_search_results(query, hybrid_results)
-        hits, cited_documents, fallback_used = _apply_reranker_fallback(
-            hybrid_results, cited_chunks(hybrid_results, outcome), outcome.cited_documents
-        )
+        hits = cited_chunks(hybrid_results, outcome)
 
         retrieval_steps.append(RetrievalStep(
             index_name=resources.index_name,
             query=query,
             hybrid_chunk_ids=[r["chunk_id"] for r in hybrid_results],
-            cited_documents=cited_documents,
+            cited_documents=outcome.cited_documents,
             suggested_queries=outcome.suggested_queries,
             dropped_count=outcome.dropped_count,
-            fallback_used=fallback_used,
         ))
-        for d in cited_documents:
+        for d in outcome.cited_documents:
             all_cited[d["id"]] = d
         return hits, outcome.suggested_queries
 

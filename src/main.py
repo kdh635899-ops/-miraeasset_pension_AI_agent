@@ -99,7 +99,6 @@ def _build_think_trace(result) -> str:
     for i, step in enumerate(result.retrieval_steps, start=1):
         lines.append(
             f"[{i}] {step.index_name} 조회: '{step.query}' → 근거 {len(step.cited_documents)}건"
-            + (" (리랭커 0건 → 검색 상위 후보로 대체)" if step.fallback_used else "")
             + (f" (제안 재검색어: {step.suggested_queries})" if step.suggested_queries else "")
         )
     if result.thinking_content:
