@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import utils.encoding  # noqa: E402  (Windows 콘솔 UTF-8 강제)
 
 from clova.client import get_usage, reset_usage  # noqa: E402
+from generate.conditional import apply_conditional_scaffold  # noqa: E402
 from generate.rag_reasoning import (  # noqa: E402
     GUIDE_TOOL,
     PRODUCT_TOOL,
@@ -234,6 +235,15 @@ def run_pipeline(
     failure_reason = outcome.failure_reason
     if failure_reason is None and ("L0 실패" in verify_summary or "L2 실패" in verify_summary):
         failure_reason = "verification_failed"
+
+    # 조건부 추천 질의(§2-마)에 answer_policy.md §3의 ①·④를 코드로 부착한다.
+    # 검증 이후에 실행한다 — 붙이는 문장이 전부 질문·고지라 인용이 필요 없고,
+    # L2가 이미 통과시킨 태그 집합을 건드리지 않기 위함이다. SAFE_FALLBACK에는
+    # 붙이지 않는다(답변 없이 조건만 나열하면 §1-1 "되묻고 끝내지 않는다" 위반).
+    if final_answer != SAFE_FALLBACK:
+        final_answer, scaffold_applied = apply_conditional_scaffold(question, final_answer)
+        if scaffold_applied:
+            verify_summary += " / 조건부 추천 질의 → §3 전제조건·확인항목 부착(코드 생성)"
 
     return PipelineResult(
         question=question,
