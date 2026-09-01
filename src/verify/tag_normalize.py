@@ -98,13 +98,22 @@ def looks_truncated(answer: str) -> bool:
 
 
 # --- malformed 태그 복구 (docs/decisions.md #29~#30) ---
-# 관측된 3종 중 2종만 지원한다: XML 속성형, ">" 누락형. literal_placeholder
-# (<doc>{id}</doc>{내용}</doc>, 닫는 태그가 2개)는 다중 인용 시 어느 </doc>가 진짜
-# 경계인지 구조적으로 모호해 citation 세탁 위험이 있고, 이번 세션 실측(A n=9, B n=8)
-# 에서도 전혀 관측되지 않아 제외한다. 새 malformation 형태를 발견해도 여기 추가하지
-# 말고 SAFE_FALLBACK으로 남긴 뒤 별도로 판단한다(범용 "깨진 XML 복구기" 금지).
+# 관측된 3종을 지원한다: XML 속성형, ">" 누락형, literal_placeholder.
+# 새 malformation 형태를 발견해도 관측 없이 여기 추가하지 말고 SAFE_FALLBACK으로
+# 남긴 뒤 별도로 판단한다(범용 "깨진 XML 복구기" 금지).
 _XML_ATTR_RE = re.compile(r'<([^<>\s]+)\s+id="([^"]*)">(.*?)</\1>', re.DOTALL)
 _MISSING_GT_RE = re.compile(r"<doc>([^<>]+?)>(.*?)</doc>", re.DOTALL)
+
+# literal_placeholder — <doc>{id}</doc>{근거 문장}</doc>. 모델이 "{id}"를 태그명에
+# 치환하지 않고 태그 *내용* 자리에 써버린 형태다. #29/#30에서는 "다중 인용 시 어느
+# </doc>가 진짜 경계인지 모호"하다는 이유로 복구 대상에서 뺐지만, 2026-09-01 실측
+# (T-020 3개 실행 재현 / T-022 1개 실행)으로 실제 구조가 확인되면서 경계 규칙이
+# 결정론적으로 정해진다: **근거 문장은 다음 "</doc>" 또는 다음 "<doc>" 중 먼저
+# 나오는 쪽에서 끝난다.** 즉 각 마커는 다음 마커 전까지만 소유하므로 인용이 여러 개
+# 있어도 서로 겹치지 않는다 — #30이 우려한 모호성이 이 규칙으로 해소된다.
+# 세탁 방지는 기존 2종과 동일하게 _recover_one()의 allowlist 검사가 담당한다
+# (id가 citedDocuments에 없으면 원문 그대로 두고 L2가 SAFE_FALLBACK 판정).
+_PLACEHOLDER_RE = re.compile(r"<doc>([^<>]+?)</doc>((?:(?!</?doc>).)*)(?:</doc>)?", re.DOTALL)
 
 
 @dataclass
@@ -149,7 +158,10 @@ def recover_malformed_tags(answer: str, cited_ids: set[str]) -> tuple[str, list[
     log: list[TagRecovery] = []
     answer = _recover_one(_XML_ATTR_RE, 2, 3, "XML속성형", answer, cited_ids, log)
     answer = _recover_one(_MISSING_GT_RE, 1, 2, ">누락형", answer, cited_ids, log)
+    answer = _recover_one(_PLACEHOLDER_RE, 1, 2, "literal_placeholder", answer, cited_ids, log)
     return answer, log
+
+
 
 
 def _demo() -> None:
@@ -222,6 +234,39 @@ def _demo() -> None:
     )
     assert recovered == "<doc>다른문서.pdf>내용</doc>"
     assert len(log) == 1 and log[0].recovered is False
+
+    # --- 패턴 3: literal_placeholder — 2026-09-01 실측(T-020) 원문 형태 ---
+    # 마커가 2개이고 첫 마커는 </doc>로 닫히지 않은 채 다음 <doc>로 이어진다.
+    raw = (
+        "<doc>R2_X.pdf__exact</doc>이 펀드의 위험등급은 "
+        "<doc>R2_X.pdf__exact</doc>3등급</doc>이며, 총보수는 1.54%입니다."
+    )
+    recovered, log = recover_malformed_tags(raw, {"R2_X.pdf"})
+    assert recovered == (
+        "<R2_X.pdf>이 펀드의 위험등급은 </R2_X.pdf>"
+        "<R2_X.pdf>3등급</R2_X.pdf>이며, 총보수는 1.54%입니다."
+    ), recovered
+    assert len(log) == 2 and all(r.recovered for r in log)
+    assert {r.pattern for r in log} == {"literal_placeholder"}
+    # 복구 후에는 미해결 태그가 남지 않아야 한다(L2 통과 조건).
+    assert set(_OPEN_TAG_RE.findall(normalize_answer_tags(recovered))) == {"R2_X.pdf"}
+
+    # 다중 문서 인용 — 마커 경계 규칙 덕에 서로 섞이지 않는다(#30 우려 지점).
+    recovered, log = recover_malformed_tags(
+        "<doc>A.pdf</doc>내용1</doc> 그리고 <doc>B.pdf</doc>내용2</doc>", {"A.pdf", "B.pdf"},
+    )
+    assert recovered == "<A.pdf>내용1</A.pdf> 그리고 <B.pdf>내용2</B.pdf>", recovered
+
+    # 세탁 방지: allowlist에 없는 id는 복구하지 않고 원문 유지 → L2가 판정한다.
+    recovered, log = recover_malformed_tags("<doc>없는파일.pdf</doc>내용</doc>", {"A.pdf"})
+    assert recovered == "<doc>없는파일.pdf</doc>내용</doc>"
+    assert len(log) == 1 and log[0].recovered is False
+
+    # 정상 태그·">"누락형과 겹치지 않는다(패턴 상호 배타 회귀).
+    recovered, _ = recover_malformed_tags("<doc41.docx>실제 문장</doc41.docx>", {"doc41.docx"})
+    assert recovered == "<doc41.docx>실제 문장</doc41.docx>"
+    recovered, log = recover_malformed_tags("<doc>A.pdf>내용</doc>", {"A.pdf"})
+    assert recovered == "<A.pdf>내용</A.pdf>" and log[0].pattern == ">누락형"
 
 
 if __name__ == "__main__":
