@@ -159,7 +159,40 @@ def recover_malformed_tags(answer: str, cited_ids: set[str]) -> tuple[str, list[
     answer = _recover_one(_XML_ATTR_RE, 2, 3, "XML속성형", answer, cited_ids, log)
     answer = _recover_one(_MISSING_GT_RE, 1, 2, ">누락형", answer, cited_ids, log)
     answer = _recover_one(_PLACEHOLDER_RE, 1, 2, "literal_placeholder", answer, cited_ids, log)
+    answer = _recover_missing_extension(answer, cited_ids, log)
     return answer, log
+
+
+# 확장자 누락형 — 모델이 <doc14.pdf> 대신 <doc14>로 쓴다. 2026-09-01 실측 2회
+# (targeted 실행, full gate 실행 모두 T-002에서 `L2 실패(['doc10','doc14'])`).
+# 위 3종과 달리 구조가 아니라 **이름**이 깨진 형태라 정규식으로 잡을 수 없고,
+# allowlist의 파일명에서 확장자를 뗀 stem과 정확히 일치하는지로 판정한다.
+_EXT_RE = re.compile(r"\.(pdf|docx|xlsx|pptx)$", re.IGNORECASE)
+
+
+def _recover_missing_extension(
+    answer: str, cited_ids: set[str], log: list[TagRecovery],
+) -> str:
+    """태그명이 allowlist 파일명의 stem과 정확히 일치하고 그런 파일이 **하나뿐**일 때만
+    확장자를 되살린다. 같은 stem을 가진 파일이 2개 이상이면(doc10.pdf/doc10.docx 동시
+    인용) 어느 쪽인지 결정할 수 없으므로 손대지 않고 L2 판정에 맡긴다 — 다른 3종과
+    동일하게 allowlist가 세탁 방지선이다."""
+    stems: dict[str, list[str]] = {}
+    for cid in cited_ids:
+        stems.setdefault(_EXT_RE.sub("", cid), []).append(cid)
+
+    def _replace(m: re.Match) -> str:
+        name, content = m.group(1), m.group(2)
+        file = source_file_of(name)
+        if file in cited_ids:
+            return m.group(0)
+        candidates = stems.get(file)
+        if candidates and len(candidates) == 1:
+            log.append(TagRecovery("확장자누락형", True, m.group(0)))
+            return f"<{candidates[0]}>{content}</{candidates[0]}>"
+        return m.group(0)
+
+    return TAG_RE.sub(_replace, answer)
 
 
 
@@ -267,6 +300,29 @@ def _demo() -> None:
     assert recovered == "<doc41.docx>실제 문장</doc41.docx>"
     recovered, log = recover_malformed_tags("<doc>A.pdf>내용</doc>", {"A.pdf"})
     assert recovered == "<A.pdf>내용</A.pdf>" and log[0].pattern == ">누락형"
+
+    # --- 패턴 4: 확장자 누락형 — 2026-09-01 실측(T-002) ---
+    recovered, log = recover_malformed_tags(
+        "<doc14>가입 대상입니다</doc14> 그리고 <doc10>설명</doc10>", {"doc10.pdf", "doc14.pdf"},
+    )
+    assert recovered == "<doc14.pdf>가입 대상입니다</doc14.pdf> 그리고 <doc10.pdf>설명</doc10.pdf>", recovered
+    assert len(log) == 2 and {r.pattern for r in log} == {"확장자누락형"}
+
+    # stem이 겹치면(doc10.pdf/doc10.docx 동시 인용) 결정 불가 → 손대지 않는다
+    recovered, log = recover_malformed_tags("<doc10>내용</doc10>", {"doc10.pdf", "doc10.docx"})
+    assert recovered == "<doc10>내용</doc10>" and log == []
+
+    # allowlist에 없는 stem은 복구하지 않는다(세탁 방지)
+    recovered, log = recover_malformed_tags("<doc99>내용</doc99>", {"doc10.pdf"})
+    assert recovered == "<doc99>내용</doc99>" and log == []
+
+    # 이미 유효한 태그는 건드리지 않는다
+    recovered, log = recover_malformed_tags("<doc14.pdf>내용</doc14.pdf>", {"doc14.pdf"})
+    assert recovered == "<doc14.pdf>내용</doc14.pdf>" and log == []
+    # 투자설명서 파일명(R2_*.pdf)에도 동일 적용
+    recovered, log = recover_malformed_tags("<R2_KR5125450023>2등급</R2_KR5125450023>",
+                                            {"R2_KR5125450023.pdf"})
+    assert recovered == "<R2_KR5125450023.pdf>2등급</R2_KR5125450023.pdf>", recovered
 
 
 if __name__ == "__main__":
