@@ -27,6 +27,7 @@ from generate.rag_reasoning import (  # noqa: E402
     run_rag_reasoning,
 )
 from retrieve.fund_lookup import LOOKUP_FUND_TOOL, lookup_fund  # noqa: E402
+from retrieve.fund_rank import RANK_FUNDS_TOOL, coverage_caveat, rank_funds  # noqa: E402
 from retrieve.rerank import RerankOutcome, cited_chunks, rerank_search_results  # noqa: E402
 from retrieve.search import Resources, hybrid_search, load_resources  # noqa: E402
 from verify import SAFE_FALLBACK, verify_answer  # noqa: E402
@@ -122,19 +123,21 @@ def _make_search_fn(
     return search_fn
 
 
-def _make_fund_lookup_fn(
+def _make_direct_fn(
+    lookup: SearchFn,
+    index_name: str,
     retrieval_steps: list[RetrievalStep],
     all_cited: dict[str, dict],
 ) -> SearchFn:
-    """lookup_fund()(정확 매칭, data/parsed_product/*.json 기반)를 감싸 retrieval_steps/
-    all_cited에 기록한다. 리랭커를 거치지 않으므로 찾은 상품 전부가 곧 인용 대상이다
-    (search_fn과 달리 하위 필터링 단계가 없음)."""
-    def fund_lookup_fn(query: str) -> tuple[list[dict], list[str]]:
-        hits, suggested = lookup_fund(query)
+    """data/parsed_product/*.json을 직접 읽는 도구(lookup_fund 정확 매칭, rank_funds
+    조건 집계)를 감싸 retrieval_steps/all_cited에 기록한다. 리랭커를 거치지 않으므로
+    반환된 상품 전부가 곧 인용 대상이다 (search_fn과 달리 하위 필터링 단계가 없음)."""
+    def direct_fn(query: str) -> tuple[list[dict], list[str]]:
+        hits, suggested = lookup(query)
         cited = [{"id": h["chunk_id"], "doc": h["text"]} for h in hits]
 
         retrieval_steps.append(RetrievalStep(
-            index_name="product_exact",
+            index_name=index_name,
             query=query,
             hybrid_chunk_ids=[h["chunk_id"] for h in hits],
             cited_documents=cited,
@@ -145,7 +148,7 @@ def _make_fund_lookup_fn(
             all_cited[d["id"]] = d
         return hits, suggested
 
-    return fund_lookup_fn
+    return direct_fn
 
 
 def _product_not_ready_fn(query: str) -> tuple[list[dict], list[str]]:
@@ -180,13 +183,17 @@ def run_pipeline(
             if product_resources is not None
             else _product_not_ready_fn
         ),
-        # lookup_fund는 FAISS/BM25 인덱스가 아니라 data/parsed_product/*.json을 직접
-        # 읽으므로 product_resources 준비 여부와 무관하게 항상 등록한다.
-        "lookup_fund": _make_fund_lookup_fn(retrieval_steps, all_cited),
+        # lookup_fund/rank_funds는 FAISS/BM25 인덱스가 아니라 data/parsed_product/*.json을
+        # 직접 읽으므로 product_resources 준비 여부와 무관하게 항상 등록한다.
+        "lookup_fund": _make_direct_fn(lookup_fund, "product_exact", retrieval_steps, all_cited),
+        "rank_funds": _make_direct_fn(rank_funds, "product_rank", retrieval_steps, all_cited),
     }
 
     outcome = run_rag_reasoning(
-        question, search_fns, tools=[GUIDE_TOOL, PRODUCT_TOOL, LOOKUP_FUND_TOOL], system_prompt=system_prompt
+        question,
+        search_fns,
+        tools=[GUIDE_TOOL, PRODUCT_TOOL, LOOKUP_FUND_TOOL, RANK_FUNDS_TOOL],
+        system_prompt=system_prompt,
     )
 
     usage = get_usage()
@@ -241,6 +248,15 @@ def run_pipeline(
     # L2가 이미 통과시킨 태그 집합을 건드리지 않기 위함이다. SAFE_FALLBACK에는
     # 붙이지 않는다(답변 없이 조건만 나열하면 §1-1 "되묻고 끝내지 않는다" 위반).
     if final_answer != SAFE_FALLBACK:
+        # rank_funds를 쓴 답변에는 정렬 축의 커버리지 한계를 코드가 덧붙인다.
+        # 실측(2026-09-01): tool 결과에 [미확보 37건]과 "단정하지 마세요"를 함께
+        # 넘겼는데도 모델이 "수익률이 가장 높은 펀드는 …입니다"로 단정했다
+        # (지표 7 위반). 수치는 데이터에서 재계산하므로 hedging 문구가 아니다.
+        for q in dict.fromkeys(s.query for s in retrieval_steps if s.index_name == "product_rank"):
+            caveat = coverage_caveat(q)
+            if caveat and caveat not in final_answer:
+                final_answer += f"\n\n{caveat}"
+                verify_summary += " / rank_funds 커버리지 한계 고지 부착(코드 생성)"
         final_answer, scaffold_applied = apply_conditional_scaffold(question, final_answer)
         if scaffold_applied:
             verify_summary += " / 조건부 추천 질의 → §3 전제조건·확인항목 부착(코드 생성)"
