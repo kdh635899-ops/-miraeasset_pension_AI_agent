@@ -13,6 +13,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TESTSET_PATH = ROOT / "tests" / "testset.jsonl"
+# adjudication 반영본(decisions.md #61). 존재하면 original과 나란히 이중 집계한다.
+# ⚠️ original을 대체하지 않는다 — 리포트 본문의 상세 집계는 항상 original 기준이다.
+TESTSET_V2_PATH = ROOT / "tests" / "testset_v2.jsonl"
 
 _LIMIT_KEYWORDS = ("확인 불가", "확인할 수 없", "존재하지 않아", "데이터가 없", "데이터셋에 없",
                    "확인되지 않", "제공되지 않", "비교 불가")
@@ -174,16 +177,8 @@ def safe_fallback_class(item: dict, rec: dict) -> str:
     return "결함(의도치 않은 SAFE_FALLBACK)"
 
 
-def main() -> None:
-    if len(sys.argv) != 2:
-        print("usage: python scripts/aggregate_testset.py <results.jsonl>")
-        sys.exit(1)
-    results_path = Path(sys.argv[1]).resolve()
-    report_path = results_path.with_name(results_path.stem + "_report.md")
-
-    testset = {it["id"]: it for it in load_jsonl(TESTSET_PATH)}
-    results = {r["question_id"]: r for r in load_jsonl(results_path)}
-
+def build_rows(testset: dict, results: dict) -> list[dict]:
+    """testset(id->item) × results(question_id->rec) → 문항별 판정 row 목록."""
     rows = []
     for qid, item in testset.items():
         rec = results.get(qid)
@@ -204,6 +199,32 @@ def main() -> None:
             "points": expected_points_match(item, rec),
             "fallback_class": safe_fallback_class(item, rec),
         })
+    return rows
+
+
+def _headline(rows: list[dict]) -> dict[str, tuple[int, int]]:
+    """비교표용 핵심 3지표 — (충족 수, 적용대상 수). N/A·제외는 분모에서 뺀다."""
+    def rate(key):
+        vals = [r[key] for r in rows]
+        return sum(v == "충족" for v in vals), sum(v in ("충족", "미충족") for v in vals)
+    return {k: rate(k) for k in ("substantive", "retrieved_cov", "cited_cov")}
+
+
+def main() -> None:
+    if len(sys.argv) != 2:
+        print("usage: python scripts/aggregate_testset.py <results.jsonl>")
+        sys.exit(1)
+    results_path = Path(sys.argv[1]).resolve()
+    report_path = results_path.with_name(results_path.stem + "_report.md")
+
+    testset = {it["id"]: it for it in load_jsonl(TESTSET_PATH)}
+    results = {r["question_id"]: r for r in load_jsonl(results_path)}
+
+    rows = build_rows(testset, results)
+    # adjudicated(v2) 이중 집계 — 있으면 비교표만 추가하고, 아래 상세 집계는 original 기준 유지
+    rows_v2 = None
+    if TESTSET_V2_PATH.exists():
+        rows_v2 = build_rows({it["id"]: it for it in load_jsonl(TESTSET_V2_PATH)}, results)
 
     total_cost = sum((r["rec"] or {}).get("cost_krw", {}).get("total", 0.0) for r in rows)
     n_error = sum(1 for r in rows if r["rec"] and r["rec"].get("stage") == "error")
@@ -291,6 +312,33 @@ def main() -> None:
                  "성공률로 해석하지 않는다. 표본 38건은 1차 benchmark이며 모델 비결정성을 "
                  "추정할 규모가 아니다.")
     lines.append("")
+
+    if rows_v2 is not None:
+        h1, h2 = _headline(rows), _headline(rows_v2)
+        lines.append("## original vs adjudicated (이중 집계)")
+        lines.append("")
+        lines.append("| 지표 | original | adjudicated |")
+        lines.append("|---|---:|---:|")
+        for key, label in (("substantive", "substantive 성공(coarse)"),
+                           ("retrieved_cov", "retrieved_source_coverage"),
+                           ("cited_cov", "cited_source_coverage")):
+            (c1, n1), (c2, n2) = h1[key], h2[key]
+            f = lambda c, n: f"{c}/{n} = {c/n*100:.1f}%" if n else "N/A"
+            lines.append(f"| {label} | {f(c1, n1)} | {f(c2, n2)} |")
+        lines.append("")
+        lines.append("> ⚠️ adjudicated는 **benchmark 측정을 교정한 값**이며 시스템 성능이 개선된 것이 "
+                     "아니다. 주최측 평가는 비공개 문제로 이뤄지므로 내부 testset_v2 점수를 외부 평가 "
+                     "예측으로 쓰지 않는다. production 개선 효과는 original 기준으로 추적한다.")
+        lines.append("> 아래 상세 집계는 전부 **original**(`tests/testset.jsonl`) 기준이다.")
+        lines.append("")
+        v2_by_id = {r["id"]: r for r in rows_v2}
+        changed = [(r["id"], k, r[k], v2_by_id[r["id"]][k])
+                   for r in rows for k in ("substantive", "retrieved_cov", "cited_cov")
+                   if r["id"] in v2_by_id and r[k] != v2_by_id[r["id"]][k]]
+        lines.append(f"- 판정이 바뀐 (문항, 지표): {len(changed)}건")
+        for qid, k, a, b in changed:
+            lines.append(f"  - {qid} / {k}: {a} → {b}")
+        lines.append("")
 
     lines.append("## 난이도별 expected_behavior_met")
     lines.append("")

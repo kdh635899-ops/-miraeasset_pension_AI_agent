@@ -30,6 +30,7 @@
 * `tagged_ids=∅ → L2 통과`는 임시 정책 — 실측 4건(T-001/003/027/029) 전부 내용이 정확·정책부합이라 폐기 시 순손실, 당장 변경하지 않음 → #49
 * formal(비어있지 않음) vs substantive(coarse, 실질 충족) 지표 분리, retrieved/cited 커버리지 분리 측정 → #42, #44, #46
 * `expected_source_all_of` 도입 — any_of만으로는 복합질의 하위요구사항 부분누락(T-012류)이 은폐됨 → #45
+* **benchmark 이중 추적(original / adjudicated)** → #61. `tests/testset.jsonl`(원본, 수정 금지) / `tests/testset_v2.jsonl`(adjudication 반영). `aggregate_testset.py`가 둘 다 집계해 리포트 상단에 비교표를 내고 상세 집계는 항상 original 기준. **accuracy 보고 시 두 수치를 항상 함께 제시하며, 내부 v2 점수를 외부 평가 예측으로 쓰지 않는다.**
 
 ## 기각·보류된 접근 (근거 없이 반복 금지)
 
@@ -51,12 +52,21 @@
 * toolChoice 가설 A 재실험(#51 스크립트만 작성, 미실행) → 배포 후 실행 대상
 * `thinking_content` 라운드별 미보존(마지막 값만 덮어써 저장, `rag_reasoning.py:176`) → #52, 진단 인프라 한계로 식별, 배포 후 로깅 개선 후보(우선순위 낮음 — 진단 능력 개선이지 직접적 정확도 개선은 아님)
 
-### 다음 작업 우선순위 (#60 갱신)
+### benchmark 측정 교정 결과 (#61, 20260827 결과 재집계 · API 0회)
+
+* FAIL 5문항(T-002/005/009/010/014)의 대체 근거 문서를 원문 대조로 blind adjudication → **5건 전부 정당**(T-002 `doc14.pdf` / T-005 `doc27.pdf` / T-009 `doc51.docx` / T-010 `doc38.docx`·`doc39.docx`·`doc5.pdf` / T-014 `doc29.xlsx`). **benchmark가 실제로 과소평가하고 있었다**
+* 단, source가 정당해도 answer가 부족하면 substantive FAIL 유지 — **T-014는 실질 오답**(미지정 시 "사전에 지정한 디폴트옵션으로 자동매수"라 답, 정답은 대기성자금/현금성자산), **T-010은 연령별 차등 누락**
+* substantive: original 25/38(65.8%) / adjudicated coarse 30/38(78.9%) / **내용 검토 반영 28/38(73.7%)** — 세 수치를 섞어 인용하지 말 것
+* 갱신된 substantive FAIL(내용 기준 10건): T-008, T-010, T-011, T-012, T-014, T-020, T-024, T-031, T-032, T-034
+* **35/38까지 필요한 순증(original 기준) = 10문항.** adjudication은 순증에 포함하지 않는다(측정 교정이지 개선이 아님)
+
+### 다음 작업 우선순위 (#60 갱신, #61 반영)
 
 1. ~~T-012 reranker 0건 폴백~~ — **채택 후 revert(#58→#60)**: targeted regression(소표본)은 통과했으나 정식 38문항 재실행에서 T-036(도메인 밖) 안전성 회귀를 유발, 순증 0으로 확인돼 되돌림. 재시도하려면 "hybrid 존재만"이 아닌 관련성 임계값 등 더 좁은 조건이 필요(#60).
 2. ~~조건부 추천 정책 system 메시지~~ — **NO-GO(#59)**: 목표 효과 0/8, T-025 회귀 신호. 문구 재튜닝 반복 금지, 카테고리 자체를 이번 라운드 후보에서 제외.
 3. **T-011 query decomposition A/B** — T-012와 별도 문제로 다룰 것(원인 계층이 다름). tool description 개입은 소규모 실험(#51 payload-capture 방식) 전제, 실측 없이 채택 금지. `run_rag_reasoning(system_prompt=...)` 배선은 #59에서 이미 완료돼 재사용 가능.
 4. **`thinking_content` 라운드별 보존** — 진단 능력 개선이지 직접적 정확도 개선은 아님, 우선순위 낮음.
+5. **T-014 / T-010 — #61에서 새로 확정된 실제 실패**. 둘 다 근거는 검색·확보됐는데 답변이 그걸 안 썼다(T-014는 `doc29.xlsx`가 `cited_source_files`에 있는데 `doc32.pdf`만 인용해 오답, T-010은 `doc38.docx`의 연령별 표 대신 감면율 부분만 사용). "retrieval 실패"가 아니라 **확보한 근거 중 요구 사실을 담은 청크를 답변이 선택하지 못하는 문제** — [[52]]·[[53]]의 reranker_drop과는 다른 계층이니 묶지 말 것.
 
 ## 배포
 
