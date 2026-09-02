@@ -17,7 +17,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import utils.encoding  # noqa: E402  (Windows 콘솔 UTF-8 강제)
 
-from clova.client import get_usage, reset_usage  # noqa: E402
+from clova.client import get_usage, reset_usage, start_request  # noqa: E402
 from generate.conditional import apply_conditional_scaffold  # noqa: E402
 from generate.rag_reasoning import (  # noqa: E402
     GUIDE_TOOL,
@@ -182,6 +182,10 @@ def run_pipeline(
     system_prompt: str | None = None,
 ) -> PipelineResult:
     reset_usage()
+    # rate limit pacing의 요청 단위 예산 시계(docs/decisions.md #71). 토큰 창 대기가
+    # 평가 타임아웃(300초)을 잡아먹어 무응답이 되는 것을 막는다 — 예산을 넘기면
+    # 기다리지 않고 진행해, 실패하더라도 SAFE_FALLBACK이 제때 나가게 한다.
+    start_request()
     retrieval_steps: list[RetrievalStep] = []
     all_cited: dict[str, dict] = {}  # chunk_id -> {"id","doc"}, 여러 라운드에 걸친 중복 제거
 

@@ -11,9 +11,9 @@
 """
 import argparse
 import json
+import logging
 import sys
 import time
-from collections import deque
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
@@ -22,139 +22,22 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 import utils.encoding  # noqa: E402,F401  (Windows 콘솔 UTF-8 강제)
+# rate pacing은 docs/decisions.md #71에서 하네스(--pace)를 떠나 production transport
+# (clova/client.py)로 옮겼다 — 이제 하네스와 production이 **같은 limiter**를 쓴다.
+# 여기서는 상수와 selftest만 빌려 쓴다(중복 구현 없음).
+from clova.client import RATE_LIMITS, RATE_WINDOW, pacer_selftest  # noqa: E402
 from pipeline import run_pipeline, try_load_product_resources  # noqa: E402
 from retrieve.search import load_resources  # noqa: E402
 from verify import SAFE_FALLBACK, guard_input  # noqa: E402
 from verify.tag_normalize import cited_source_files  # noqa: E402
 
+# client.py의 pacing·429 로그(logger.info/warning)를 콘솔에서 보이게 한다.
+# production은 main.py가 같은 설정을 이미 하고 있다.
+logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+
 TESTSET_PATH = ROOT / "tests" / "testset.jsonl"
 RESULTS_DIR = ROOT / "tests" / "results"
-DEFAULT_SLEEP = 2.0  # 초 — 429 대비 최소 스로틀(client.py의 지수 백오프 재시도를 보완)
-
-# --------------------------------------------------- 429 완화 (harness 전용) ----
-# 2026-09-02 응답 헤더 실측: 엔드포인트별로 60 requests/60s + 토큰 상한이 따로 걸린다.
-#   embedding 40,000 tok/60s / reranker 45,000 tok/60s / rag_reasoning 30,000 tok/60s
-# 문항 1건이 이 창을 혼자 넘길 수 있다(9/1 게이트 실측: T-011 리랭커 50,370토큰/6호출
-# → 45,000 상한 초과). 문항 간 sleep으로는 못 막고, client.py의 백오프(1s·2s·3회)로도
-# 60초 창을 넘기지 못해 429가 그대로 실패로 남는다(docs/decisions.md #68).
-#
-# 그래서 **테스트 실행에서만** 호출 직전에 60초 창의 누적 토큰을 보고 필요한 만큼 잠든다.
-# production의 재시도·백오프 정책(clova/client.py post_with_retry)은 건드리지 않는다 —
-# 여기서 하는 일은 재시도가 아니라 애초에 창을 넘기지 않도록 하는 pacing이다.
-RATE_LIMITS = {"embedding": 40_000, "reranker": 45_000, "rag_reasoning": 30_000}
-RATE_WINDOW = 60.0  # 초 (x-ratelimit-reset-*가 전부 60s)
-RATE_SAFETY = 0.8   # 상한의 80%만 쓴다 (추정 오차·서버측 창 정렬 차이 여유분)
-RATE_MAX_REQUESTS = 48  # 60 req/60s의 80%
-
-
-class _TokenPacer:
-    """엔드포인트 1개의 60초 슬라이딩 창을 추적해, 다음 호출이 상한을 넘길 것 같으면
-    가장 오래된 호출이 창 밖으로 빠질 때까지 잠든다.
-
-    호출 전에는 이번 호출이 몇 토큰일지 알 수 없으므로 **지금까지 관측된 최대치**를
-    보수적 추정치로 쓴다. 창이 비어 있으면(=혼자서도 상한을 넘는 호출) 더 기다려도
-    소용없으므로 그대로 진행한다.
-    """
-
-    def __init__(self, stage: str, limit: int) -> None:
-        self.stage = stage
-        self.budget = limit * RATE_SAFETY
-        self.events: deque[tuple[float, int]] = deque()  # (단조시각, 토큰수)
-        self.peak = 0
-
-    def _prune(self, now: float) -> int:
-        while self.events and now - self.events[0][0] > RATE_WINDOW:
-            self.events.popleft()
-        return sum(tok for _, tok in self.events)
-
-    def wait(self) -> None:
-        while True:
-            now = time.monotonic()
-            used = self._prune(now)
-            if not self.events:
-                return  # 창이 비었다 — 더 기다려도 얻을 게 없다
-            if used + self.peak <= self.budget and len(self.events) < RATE_MAX_REQUESTS:
-                return
-            sleep_for = RATE_WINDOW - (now - self.events[0][0]) + 0.5
-            print(f"  [pace] {self.stage}: 60초창 {used:,}tok/{len(self.events)}req "
-                  f"+ 예상 {self.peak:,}tok > 예산 {self.budget:,.0f} → {sleep_for:.0f}초 대기")
-            sys.stdout.flush()
-            time.sleep(sleep_for)
-
-    def record(self, tokens: int) -> None:
-        self.events.append((time.monotonic(), tokens))
-        self.peak = max(self.peak, tokens)
-
-
-def install_rate_pacing() -> None:
-    """CLOVA 호출 지점을 pacing 래퍼로 감싼다. 각 모듈이 import 시점에 client의 함수를
-    자기 전역으로 바인딩해두므로(`from clova.client import rerank as _rerank_call`),
-    clova.client가 아니라 **호출하는 모듈 쪽 이름**을 교체해야 한다."""
-    import generate.rag_reasoning as gen_rag
-    import retrieve.rerank as ret_rerank
-    import retrieve.search as ret_search
-
-    def wrap(module, attr: str, stage: str, tokens_of) -> None:
-        pacer = _TokenPacer(stage, RATE_LIMITS[stage])
-        original = getattr(module, attr)
-
-        def paced(*args, **kwargs):
-            pacer.wait()
-            result = original(*args, **kwargs)
-            pacer.record(tokens_of(result))
-            return result
-
-        setattr(module, attr, paced)
-
-    wrap(ret_rerank, "_rerank_call", "reranker", lambda r: r.total_tokens)
-    wrap(gen_rag, "_rag_reasoning_call", "rag_reasoning", lambda r: r.total_tokens)
-    wrap(ret_search, "embed", "embedding", lambda r: r.input_tokens)
-    print(f"rate pacing 활성화: {RATE_LIMITS} (창 {RATE_WINDOW:.0f}초, 안전계수 {RATE_SAFETY})")
-
-
-def _pacer_selftest() -> None:
-    """_TokenPacer 자체 점검 — API 호출 0회, 실제 대기 0초.
-
-    time.sleep과 time.monotonic을 함께 가짜로 바꾼다. sleep만 바꾸면 시계가 멈춰 있어
-    창이 영원히 안 비고 wait()가 busy-loop을 돈다(실측: 60초 소모).
-    """
-    slept: list[float] = []
-    clock = [1_000.0]
-    real_sleep, real_monotonic = time.sleep, time.monotonic
-
-    def fake_sleep(seconds: float) -> None:
-        slept.append(seconds)
-        clock[0] += seconds
-
-    time.sleep, time.monotonic = fake_sleep, lambda: clock[0]  # type: ignore[assignment]
-    try:
-        p = _TokenPacer("reranker", 45_000)  # 예산 36,000
-        p.wait()
-        assert not slept, "창이 비었으면 대기하지 않는다"
-
-        p.record(10_000)  # 창 10,000 / peak 10,000 → 10,000+10,000 <= 36,000
-        p.wait()
-        assert not slept, "예산 안이면 대기하지 않는다"
-
-        p.record(10_000)
-        p.record(10_000)  # 창 30,000 + peak 10,000 = 40,000 > 36,000 → 대기
-        p.wait()
-        assert slept, "예산 초과 시 대기해야 한다"
-        # 가장 오래된 호출이 창 밖으로 빠질 만큼만 잔다(창 전체를 자지 않는다).
-        assert 0 < slept[0] <= RATE_WINDOW + 1, f"대기 시간이 비정상: {slept[0]}"
-        # 한 번 자고 나면 창이 비워져 곧바로 통과해야 한다(busy-loop 방지).
-        assert len(slept) == 1, f"대기가 {len(slept)}회 반복됨 — 창이 비워지지 않았다"
-
-        # 혼자서도 예산을 넘는 호출은 더 기다려도 소용없으므로 창이 비면 그대로 진행한다.
-        solo = _TokenPacer("rag_reasoning", 30_000)
-        solo.record(99_999)
-        solo.events.clear()
-        slept.clear()
-        solo.wait()
-        assert not slept, "창이 비었으면 peak가 예산을 넘어도 진행한다"
-    finally:
-        time.sleep = real_sleep
-    print("pacer selftest ok (API 호출 0회)")
+DEFAULT_SLEEP = 2.0  # 초 — 문항 간 최소 스로틀(60초 토큰 창 pacing은 client.py가 담당)
 
 
 def load_testset() -> list[dict]:
@@ -228,13 +111,13 @@ def main() -> None:
     parser.add_argument("--sleep", type=float, default=DEFAULT_SLEEP)
     parser.add_argument("--limit", type=int, default=None, help="앞에서부터 N건만 실행 (calibration용)")
     parser.add_argument("--ids", type=str, default=None, help="지정한 question_id만 실행 (쉼표 구분, 소규모 targeted regression용)")
-    parser.add_argument("--pace", action="store_true", help="엔드포인트별 60초 토큰 창을 추적해 429를 예방 (harness 전용, production 재시도 정책은 불변)")
+    parser.add_argument("--pace", action="store_true", help="(#71 이후 무의미 — pacing은 clova/client.py에 상시 내장. 하위호환용으로만 남김)")
     parser.add_argument("--retry-429", type=int, default=0, help="문항이 429로 실패하면 창이 비워질 때까지 기다렸다 재실행 (최대 N회, 무한 재시도 금지)")
-    parser.add_argument("--selftest", action="store_true", help="_TokenPacer 자체 점검만 하고 종료 (API 호출 0회)")
+    parser.add_argument("--selftest", action="store_true", help="토큰 창 limiter 자체 점검만 하고 종료 (API 호출 0회)")
     args = parser.parse_args()
 
     if args.selftest:
-        _pacer_selftest()
+        pacer_selftest()
         return
 
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -253,8 +136,9 @@ def main() -> None:
         todo = todo[: args.limit]
     print(f"전체 {len(items)}건 중 {len(todo)}건 실행 예정 → {out_path}")
 
+    print(f"rate pacing(clova/client.py 내장): {RATE_LIMITS} (창 {RATE_WINDOW:.0f}초)")
     if args.pace:
-        install_rate_pacing()
+        print("  (--pace는 #71 이후 no-op입니다 — pacing이 production 경로에 상시 켜져 있습니다)")
 
     guide_resources = load_resources("guide")
     product_resources = try_load_product_resources()

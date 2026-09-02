@@ -21,4 +21,8 @@ EXPOSE 8000
 
 # --app-dir src: src/ 하위 모듈들이 서로를 최상위 이름으로 import하므로(예:
 # `from pipeline import ...`), src를 sys.path에 넣어야 main.py의 import 체인이 그대로 동작한다.
-CMD ["python", "-m", "uvicorn", "main:app", "--app-dir", "src", "--host", "0.0.0.0", "--port", "8000"]
+# --workers 1: uvicorn 기본값과 같은 값이지만 **명시적으로 고정**한다. clova/client.py의
+# rate limit limiter는 프로세스 로컬이라(docs/decisions.md #71) 워커를 늘리면 각 워커가
+# 서로의 토큰 사용량을 모른 채 같은 CLOVA 쿼터를 나눠 써 429가 다시 난다.
+# 평가는 "순차 1건씩, 동시 요청 없음"이라 워커를 늘릴 이유도 없다.
+CMD ["python", "-m", "uvicorn", "main:app", "--app-dir", "src", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]

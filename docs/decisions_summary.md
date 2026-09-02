@@ -82,13 +82,19 @@
 * ✅ **최종 게이트는 38/38 전부 정상 측정**(#70). `--pace` 적용으로 **429 0건**. T-004 1건이 400 Bad Request로 실패했으나 단독 재실행에서 통과 → 일과성, 동일 결과표에 병합
 * **최종 순증 +1의 내역**: **T-031 +1(P2 직접, `suggestedQueries` 경로)** / **T-002 +1(#66 라이브 재확인, P2 무관)** / **T-009 −1(HCX 변동 — `truncated` → SAFE_FALLBACK, 검색 문제 아님)**
 * ⚠️ **T-014는 coarse만 올랐다** — P2가 검색·인용은 고쳤으나(`doc55.docx` 인용 획득) 답변 본문이 #61이 지적한 오답("사전에 지정한 디폴트옵션으로 자동매수", 정답은 대기성자금/현금성자산)을 그대로 반복 → **substantive FAIL 유지**. coarse 상승을 실질 회복으로 인용하지 말 것
+* 🔴 **T-014 종료 → #71 NO-GO, production 변경 0건.** frozen payload(`tests/frozen_t014_generation_20260902.json`)로 retrieval·리랭커 재실행 없이 generation만 5회 재생: **5/5 전부 오답 주장 포함**. 순열(gold-first/reverse)은 정답 사실의 *등장*만 3/3으로 안정화시켰을 뿐 틀린 결론 문장은 한 번도 못 지웠다 → **Case 3 systematic evidence-utilization bias**. 근거가 모순인 게 아니라 **인접 조건절 붕괴**다: `doc32.pdf#c5`("**부담금투자비율** 미등록 → 사전에 **지정한** 디폴트옵션 자동매수" = 지정한 사람 케이스)를 `doc55.docx#c2`("투자비율 미등록 **및 디폴트옵션 미지정** → 현금성자산" = 질문자 케이스)로 일반화한다. T-014 전용이 안 되는 결정론적 규칙이 없어 NO-GO → full gate 재실행 안 함, accuracy 31/38 유지, **T-014 연구 종료**
+* 🔴 **정정(#71): 연구노트 §1-2가 지목한 T-014 정답 청크 `doc29.xlsx#c24`는 generation에 도달한 적이 없다** — 하이브리드 17위까지만 오르고 리랭커가 인용하지 않았다. generation에 실제로 간 정답 근거는 `doc55.docx#c2` 하나뿐이며 tool 결과 **7건 중 7번째**에 놓였다
+* 🟡 **부수 관측(#71, 수정 안 함)**: `cited_chunks()`(`retrieve/rerank.py:157`)가 리랭커 순위를 버리고 **하이브리드 순위순**으로 tool 결과를 만든다(T-014 정답 근거는 리랭커 2/7위 → 모델에겐 7/7). 일반적 개선 여지는 있으나 실험상 T-014를 못 고치고, retrieval 불가침·accuracy 종료(#70)에 저촉되며 채택 시 full 38 gate가 전제 → **별도 지시 없이 착수 금지**
 * ⚠️ **T-012의 "충족→미충족"은 9/2 E1' 게이트 대비 수치다.** 9/1 baseline에서도 `cited_files=[]` 미충족이었으므로 baseline 대비 변화 없음 → 회귀로 계산하지 말 것
 * **E1' 이번 게이트 직접 순증 0** — 순열 11스텝 발동 / 2스텝 회복(둘 다 T-011, 5건·4건)이나 T-011은 답변 계층에서 실패. E1' retain 근거는 **T-036 안전성**(순열 5스텝 전부 0건, SAFE_FALLBACK 유지)과 #68의 T-012 회복 기록
 * 🔴 **accuracy 작업 종료(#70)** — 새 후보(논문 조사·m=5/m=10·새 리랭커·청킹/임베딩 교체·새 폴백·프롬프트 튜닝) 시작 금지. 다음 단계는 **deployment / E2E / 제출 안정화**. 명백한 production-breaking bug만 별도 처리
 
 * ⚠️ **9/2 게이트는 T-011·T-036이 429로 미측정이라 38문항 수치를 9/1과 직접 비교할 수 없다.** 측정된 **공통 36문항 기준 27/36 → 27/36(순증 0)**이며, 내역은 **T-012 +1(E1' 귀속, 순열 발동 확인) / T-021 −1(non-engagement #67, 순열 미발동으로 무관) / T-002 +1(HCX 변동, 순열 미발동)**이다 → #68. **총점 정체를 E1' 무효로 읽지 말 것** — E1' 귀속 순증은 +1
 * ✅ ~~429 미해결(#68)~~ → **#69에서 근본원인 규명 + 테스트 하네스 해결**. 상한은 요청 수가 아니라 **60초당 토큰**이 먼저 걸린다(헤더 실측: reranker **45,000 tok/60s**, rag_reasoning **30,000 tok/60s**, embedding 40,000 tok/60s). 9/1 실측에서 **T-011 혼자 리랭커 50,370토큰**을 써 상한을 넘겼다 — 문항 1건이 창을 혼자 넘기므로 **문항 간 sleep으로는 원리적으로 못 막고**, `post_with_retry` 백오프(최대 3초)도 60초 창을 못 넘긴다. → #68이 적은 "백오프 상향"은 **처방이 틀렸다**. 필요한 것은 재시도가 아니라 pacing. `scripts/run_testset.py --pace`(`_TokenPacer`, 60초 슬라이딩 창·상한 80%)로 해결했고 **production 재시도 정책은 한 줄도 바꾸지 않았다**
-* 🟡 **production에는 pacing이 없다**(#69, #70). 평가는 "순차 1건씩, 동시 요청 없음"이라 문항 간 간격은 자연 확보되지만 **단일 문항이 60초 토큰 창을 넘기는 구조는 그대로**다 → 배포 단계 검토 대상
+* ✅ ~~production에는 pacing이 없다(#69, #70)~~ → **#71에서 해결.** `_TokenPacer`를 하네스(`--pace`)에서 **중앙 transport(`src/clova/client.py`)로 이동** — 하네스와 production이 같은 limiter를 쓴다(하네스 중복 약 120줄 삭제). `post_with_retry(..., stage=)`가 호출 직전 60초 창을 확인해 pacing하고, 429 시 **`Retry-After` 우선** → 없으면 창 기준(상한 30초). 롤백 `CLOVA_PACING=off`. 새 dependency 0개. `run_pipeline()`이 `reset_usage()` 옆에서 `start_request()`만 호출하고 **sleep은 전부 client.py에 있다**
+* 🔴 **#71의 핵심 발견 — pacing만 넣으면 오히려 나빠지는 문항이 있다.** T-036 실측이 **413.7초**로 평가 타임아웃 300초를 초과했다(리랭커 21회·209,628토큰 — E1'이 0건 스텝 7개에서 3배 발동. 45,000 tok/60s 상한에서 **어떤 pacing으로도 최소 280초** 필요 = 물리적 한계, pacer 버그 아님). pacing이 없던 때는 같은 문항이 429로 **빨리 죽어** SAFE_FALLBACK(= T-036의 정답, #69 SAFETY PASS)을 제때 냈다 → **"느린 성공"이 "타임아웃 무응답"으로 악화**. → **요청 단위 pacing 예산 180초**(`CLOVA_PACING_BUDGET`) 도입: 예산 초과 시 대기를 멈추고 그대로 호출, 429면 재시도 없이 즉시 실패시켜 `main.py`가 SAFE_FALLBACK을 타임아웃 전에 반환한다. **느리게 맞히는 것보다 제때 안전 응답**
+* ✅ **#71 신뢰성 실측**: heavy T-036 413.7초 → **185.6초**(SAFE_FALLBACK 정상·스키마 동일) / 순차 3건 총 134.3초(28.9·72.4·33.1) **429 0건** / 순차 4건 **429 0건**·E1' 회복 로그 확인 / light는 빈 창 즉시 통과 / runaway retry 없음. accuracy 로직(E1'·P2·retrieval·prompt·maxTokens·toolChoice·SAFE_FALLBACK·L0~L2·citation 복구·answer schema) **전부 불변**
+* ⚠️ **#71 한계**: limiter가 **프로세스 로컬** → `Dockerfile` CMD에 `--workers 1`을 명시 고정(기본값과 동일, 동작 변화 없음). 워커를 늘리면 쿼터 보호 불가. 다음 호출 토큰 추정에 **관측 최대치(peak)**를 써 보수적. 180초 예산은 튜닝 상수(평가 환경 지연이 크면 조정). 예산 소진 경로는 답변 품질이 아니라 안전 응답으로 종료된다. T-036류의 E1' 3배 발동 비용을 줄이는 것은 accuracy 로직 변경이라 하지 않았다
 
 * **production 변경에 귀속되는 순증: +2** (T-020 = #62 `literal_placeholder` / T-032 = #63 스캐폴드). **#66의 "+3"에서 T-034를 뺀 값** — #67 audit 결과 T-034의 판정 반전은 `_LIMIT_KEYWORDS` artifact + #63만으로도 발생하므로 #64에 귀속 불가(판정 C)
 * benchmark/evaluator correction: T-005·T-010·T-014(#61 adjudication), T-034 8/31 FAIL(#67 어휘게이트 artifact)
@@ -116,6 +122,8 @@
 * 기동 시점에 필수 환경변수 6개·인덱스 파일 8개 존재를 검증, 누락 시 fail-fast 종료(값은 로그에 남기지 않음) — 조용한 `.env` 누락이 200+SAFE_FALLBACK으로 감춰져 평가 중 전 문항 0점을 아무도 못 알아채는 상황 방지 → #56
 * Dockerfile 베이스 이미지는 patch 버전까지 고정(`python:3.14.7-slim-bookworm`, Docker Hub 태그 실존 확인) — 제출물 재현성 → #57
 * faiss-cpu/kiwipiepy/pymupdf는 abi3 manylinux wheel(3.14 전용 아님), numpy만 cp314 전용 wheel — "cp314 전용 wheel 전부 존재"는 부정확한 표현이었음, 결론(3.14 유지)엔 영향 없음 → #57
+* **rate limit pacing은 `src/clova/client.py`에 상시 내장**(#71). 엔드포인트별 60초 토큰 창 + 요청당 180초 pacing 예산. 환경변수 `CLOVA_PACING=off`(롤백) / `CLOVA_PACING_BUDGET=180`(예산 조절). `Dockerfile` CMD는 `--workers 1` 고정 — limiter가 프로세스 로컬이라 워커를 늘리면 429가 재발한다
+* `scripts/run_testset.py --pace`는 #71 이후 **no-op**(하위호환용). pacing이 production 경로에 상시 켜져 있어 하네스가 따로 설치할 것이 없다. `--selftest`는 client의 limiter를 API 0회로 점검한다
 
 ## 갱신 규칙
 

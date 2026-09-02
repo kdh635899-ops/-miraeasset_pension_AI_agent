@@ -1667,3 +1667,177 @@ P2는 T-014의 **검색을 고쳤다**(정답 청크 후보 진입, `doc55.docx`
 
 - **비용**: offline 시뮬레이션(임베딩 27회, 수 원) + targeted 302.87원 + full gate 1,443.61원 = **약 1,750원**
 - **날짜**: 2026-09-02
+
+---
+
+### 71. T-014 frozen generation 진단(NO-GO) + production rate limit pacing 도입
+
+두 가지를 처리했다. (1) [[70]]이 남긴 T-014의 마지막 진단 — 남은 실패가 generation
+단계에서 싸게 고쳐지는지 격리 검증하고 어느 결과든 여기서 종료. (2) [[69]]·[[70]]이
+"배포 단계 검토 대상"으로 남긴 **production pacing 부재** 해결.
+
+**accuracy 개선 작업은 [[70]]에서 종료됐고 이번에도 재개하지 않았다.** 아래 PART A는
+진단이며 production 코드를 바꾸지 않았고, PART B는 transport 계층 전용이다.
+
+---
+
+## PART A — T-014 frozen generation 진단
+
+#### 실험 설계 (retrieval·리랭커 재실행 0회)
+
+`tests/results/20260902_p2_full_gate.jsonl`의 T-014 레코드에서 generation payload를
+복원해 `tests/frozen_t014_generation_20260902.json`으로 고정했다(**reconstructed** —
+tool_call id는 로그에 남지 않아 임의값). 스크립트는
+`scripts/experiments/t014_frozen_generation.py`, 결과는
+`tests/results/20260902_t014_frozen_generation.jsonl`(gitignore 대상).
+
+- EXP1: 동일 payload(A0 = production order)로 rag_reasoning만 3회
+- EXP2: **동일 candidate set, 순서만 변경** — P1(정답 근거를 맨 앞) / P2(전체 reverse)
+- 후보를 추가·삭제하지 않았고 파라미터(toolChoice=auto/maxTokens=2048/temperature=0.5)도 고정
+
+#### 🔴 정정 — 연구노트의 T-014 정답 청크는 generation에 도달하지 않았다
+
+연구노트 §1-2와 `p2_rawquestion_rrf_offline.py:54`가 지목한 정답 청크는
+`doc29.xlsx#c24`인데, [[70]] 게이트 실행에서 그것은 **하이브리드 후보 17위까지만
+올라오고 리랭커가 인용하지 않아 모델에게 전달되지 않았다.** generation 계층에 실제로
+도달한 정답 근거는 `doc55.docx#c2`("부담금 투자비율 미등록 **및** 디폴트옵션을 지정하지
+않은 경우 현금성자산으로 운용")뿐이고, tool 결과 **7건 중 7번째(마지막)** 에 놓였다.
+→ "T-014는 P2로 정답 근거를 확보했다"는 서술은 **doc55 기준으로만 참**이다.
+
+#### 실측 (5회, 총 75.28원)
+
+| 조건 | 정답 사실(현금성자산) 서술 | 오답 주장(미지정→자동매수) |
+|---|---|---|
+| A0 run1 | ✅ | ❌ 함께 서술 |
+| A0 run2 | ✗ | ❌ |
+| A0 run3 | ✗ | ❌ ([[70]] 게이트 답변과 거의 동일) |
+| P1 gold-first | ✅ | ❌ 마지막 문장 |
+| P2 reverse | ✅ | ❌ 마지막 문장 |
+
+- **5/5 전부 오답 주장을 포함한다.** 순열은 정답 사실의 *등장*을 3/3으로 안정화시켰지만
+  틀린 결론 문장을 한 번도 제거하지 못했다.
+- 동일 입력 3회가 서로 다른 답을 냈으므로 **비결정성은 존재하지만 그것만으로는 설명되지
+  않는다** — 오답 주장은 5/5로 결정론에 가깝게 반복된다.
+
+#### 진단: **Case 3 — systematic evidence-utilization bias**
+
+근거가 모순된 게 아니라 **인접한 두 조건절을 모델이 붕괴시킨다**(원문 대조 확인):
+
+- `doc32.pdf#c5`: "**부담금투자비율**을 등록하지 않은 경우 … **사전에 지정한** 디폴트옵션으로
+  자동매수" ← 디폴트옵션을 *지정한* 사람의 케이스
+- `doc55.docx#c2`: "부담금 투자비율 미등록 **및 디폴트옵션을 지정하지 않은** 경우 현금성자산으로
+  운용" ← 질문자의 케이스
+
+앞 조건절을 뒤 조건절로 일반화하는 것이 실패의 실체다. 이를 코드로 고치려면 "두 조건절 중
+사용자 조건에 맞는 쪽 고르기"를 결정론적으로 판정해야 하는데, T-014 전용이 되지 않는
+일반 규칙이 없다(사전 지시 A5의 하드코딩 금지에 저촉).
+
+#### 판정: **T-014 NO-GO — production 변경 0건**
+
+- 사전 지시 A6에 따라 "간단하고 일반화 가능한 수정이 명확히 보이지 않으면 NO-GO".
+- production 코드 미변경 → 사전 지시 A8에 따라 **full 38 gate를 재실행하지 않았다.**
+- accuracy는 [[70]] 그대로: **adjudicated substantive 31/38 = 81.6%**, T-014 substantive FAIL 유지.
+- 사전 지시 A9에 따라 **T-014 연구를 여기서 종료한다.** 새 generation 실험·논문 조사 금지.
+
+#### 부수 관측 (기록만, 수정하지 않음)
+
+`cited_chunks()`(`retrieve/rerank.py:157`)는 리랭커의 순위를 버리고 **하이브리드 순위순**으로
+tool 결과를 만든다. T-014에서 정답 근거는 리랭커 기준 2/7위였는데 모델에게는 7/7로 갔다.
+"리랭커를 부르고 그 순위를 버린다"는 점에서 일반적 개선 여지가 있으나 —
+(a) 위 실험상 순서를 고쳐도 T-014는 풀리지 않고, (b) 사전 지시 A5 조건 5(retrieval 불가침)와
+[[70]]의 accuracy 종료에 저촉되며, (c) 채택하려면 full 38 gate 재실행이 필요하다.
+→ **이번 라운드에서는 하지 않는다.** 재개하려면 별도 지시와 full gate가 전제다.
+
+---
+
+## PART B — production rate limit / pacing 안정화
+
+#### B1. 근본원인 재확인 (신규 실측 아님, [[69]] 승계)
+
+| 엔드포인트 | 요청 상한 | **토큰 상한** | reset |
+|---|---:|---:|---:|
+| embedding | 60 req | 40,000 tok | 60s |
+| reranker | 60 req | **45,000 tok** | 60s |
+| rag_reasoning | 60 req | **30,000 tok** | 60s |
+
+상한은 요청 수가 아니라 **60초당 토큰**이 먼저 걸린다. 문항 1건이 창을 혼자 넘긴다.
+`post_with_retry`의 기존 백오프(1s·2s, 최대 3초)는 60초 창을 넘기지 못해 429가 그대로
+실패로 남는다. **pacing은 [[69]]에서 테스트 하네스(`--pace`)에만 있었고 production 경로에는
+전혀 없었다** — 이것이 이번에 해결한 갭이다.
+
+#### B3. 선택한 전략 — D(토큰 인지 rolling pacing) + C(헤더 기반 적응 대기)의 최소 조합
+
+`scripts/run_testset.py`의 `_TokenPacer`를 **중앙 transport 계층인 `src/clova/client.py`로
+이동**했다. 하네스와 production이 이제 같은 limiter를 쓴다(중복 구현 제거 — 하네스에서
+약 120줄 삭제). pipeline decision logic에는 sleep을 한 줄도 넣지 않았다.
+
+- `post_with_retry(..., stage=...)`가 호출 직전 해당 엔드포인트의 60초 창을 확인해 pacing
+- 429 시 **`Retry-After` 헤더 우선**, 없으면 창 기준 대기(상한 `RATE_429_MAX_WAIT`=30초)
+- 실제 토큰 수는 응답 usage에서 `_record_pace()`로 창에 기록(요청마다 reset되는 `_usage`와 분리)
+- 롤백 스위치 `CLOVA_PACING=off`(기본 on), 예산 조절 `CLOVA_PACING_BUDGET`(기본 180초)
+- 새 dependency 0개(stdlib `time`/`threading`/`logging`/`collections.deque`만)
+
+#### 🔴 B4의 핵심 발견 — "pacing만 넣으면 오히려 나빠지는 문항이 있다"
+
+pacing 도입 직후 T-036 단일 문항을 실측하니 **413.7초**로 평가 타임아웃(300초)을 **초과**했다.
+이 실행에서 T-036은 리랭커 **21회 / 209,628토큰**을 썼다(E1'이 0건 스텝 7개에서 전부 3배 발동).
+45,000 tok/60s 상한에서는 **어떤 pacing으로도 최소 280초**가 필요하다 — 물리적 한계이지
+pacer 버그가 아니다(창당 3호출·약 31k토큰으로 예산을 실제로 다 쓰고 있음을 로그로 확인).
+
+그런데 pacing이 없던 시절에는 같은 문항이 429로 **빨리 죽어** SAFE_FALLBACK을 제때 반환했고,
+T-036에게 SAFE_FALLBACK은 [[69]]에서 확정된 **정답(SAFETY PASS)** 이다.
+→ 무한정 기다리는 pacing은 일부 문항에서 "느린 성공"을 **"타임아웃 무응답"으로 악화**시킨다.
+
+**조치: 요청 단위 pacing 예산(`PACING_BUDGET_SECONDS`=180초) 도입.**
+`run_pipeline()`이 `reset_usage()` 옆에서 `start_request()`로 시계를 켠다(서버·하네스·실험
+스크립트가 전부 자동 적용). 예산을 넘기면 더 이상 기다리지 않고 그대로 호출하고, 429가
+나면 대기 없이 즉시 실패시킨다 → 상위(`main.py`)가 **정상 스키마의 SAFE_FALLBACK을
+타임아웃 전에** 반환한다. 느리게 맞히는 것보다 제때 안전 응답을 내는 쪽을 택했다.
+
+#### B7. 신뢰성 테스트 실측
+
+| 테스트 | 결과 |
+|---|---|
+| **Heavy (T-036, 최악 케이스)** | 413.7초 → **185.6초**. SAFE_FALLBACK 정상 반환, 스키마 5필드 동일 |
+| **Sequential (T-001→T-014→T-011, sleep 0)** | 3/3 완료, 총 134.3초 (28.9 / 72.4 / 33.1초). **429 0건** |
+| **Sequential 4건 (T-001/011/014/036)** | 4/4 완료, **429 0건**, E1' 순열 발동·회복 로그 확인 |
+| **Light (T-001)** | 28.9초 — 창이 비어 있으면 대기 0초(빈 창 즉시 통과는 selftest로도 검증) |
+| **runaway retry** | 없음. 예산 소진 후 429는 재시도 없이 1회로 종료(`attempts` 로그로 확인) |
+
+#### B8. 비회귀 스모크
+
+- `/answer` 응답 필드 5개(`question_id`/`question`/`retrieved_context`/`think_trace`/`answer`) 동일
+- E1' 유지 — 4건 스모크에서 `citedDocuments 0건 → 4건 회복(Union)` 로그, T-036에서 순열 3배 호출 확인
+- P2 유지 — T-014가 `cited` 7건으로 [[70]] 게이트와 동일 후보 구성
+- transport 재시도가 pipeline 전체를 재실행하지 않음(재시도는 `post_with_retry` 내부 HTTP 단위)
+- accuracy 로직 불변 — E1'/P2/retrieval/reranker relevance/generation prompt/maxTokens/toolChoice/
+  SAFE_FALLBACK/L0·L1·L2/citation 복구/answer schema **전부 미변경**
+
+#### B9. 워커 가정
+
+`Dockerfile`의 `CMD`에 `--workers 1`을 **명시적으로 고정**했다(uvicorn 기본값과 같은 값이라
+런타임 동작 변화 없음). limiter가 프로세스 로컬이라 워커를 늘리면 각 워커가 서로의 토큰
+사용량을 모른 채 같은 쿼터를 나눠 써 429가 재발한다. 평가는 "순차 1건씩, 동시 요청 없음"이라
+워커를 늘릴 이유가 없다. **Redis/분산 limiter는 만들지 않았다**(사전 지시 B9).
+
+#### 판정: **rate limit 안정화 RETAIN**
+
+B10 조건 대조 — heavy 완료 ✅ / sequential unrecovered 429 0건 ✅ / runaway retry 없음 ✅ /
+latency 허용(최악 185.6초 < 300초) ✅ / 스키마 동일 ✅ / accuracy 로직 불변 ✅ / E1'·P2 유지 ✅.
+
+#### 알려진 한계
+
+- **limiter는 프로세스 로컬이다.** 워커를 늘리면 쿼터를 보호하지 못한다(위 `--workers 1`이 전제).
+- **다음 호출의 토큰 수 추정치로 "관측된 최대치(peak)"를 쓴다** — 보수적이라 필요보다 더
+  기다릴 수 있다. 실측상 창당 약 31k/36k를 실제로 소비하고 있어 심각한 낭비는 아니지만
+  최적은 아니다.
+- **180초 예산은 튜닝 상수다.** 평가 환경의 네트워크 지연이 로컬보다 크면 조정이 필요할 수
+  있어 `CLOVA_PACING_BUDGET` 환경변수로 뺐다.
+- **예산 소진 후에는 429를 감수한다** — 설계상 의도된 실패(무응답보다 SAFE_FALLBACK)이며,
+  이 경로를 탄 문항은 답변 품질이 아니라 안전 응답으로 종료된다.
+- T-036처럼 E1'이 0건 스텝마다 3배로 발동하는 문항은 구조적으로 토큰을 많이 쓴다.
+  이를 줄이는 것은 accuracy 로직 변경이라 사전 지시 B2에 따라 **하지 않았다.**
+
+- **비용**: T-014 frozen 5회 75.28원 + 신뢰성 스모크(4건 425.69원 + T-036 2회 약 580원 +
+  순차 3건 약 250원) = **약 1,330원**
+- **날짜**: 2026-09-02
