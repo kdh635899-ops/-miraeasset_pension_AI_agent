@@ -103,11 +103,16 @@ def _make_search_fn(
     top_k: int,
     retrieval_steps: list[RetrievalStep],
     all_cited: dict[str, dict],
+    raw_question: str,
 ) -> SearchFn:
     """resources(guide 또는 product)에 대해 [하이브리드 검색 → 리랭커]를 수행하는
-    tool 실행기를 만든다. index_name은 resources에서 그대로 가져와 think_trace에 남긴다."""
+    tool 실행기를 만든다. index_name은 resources에서 그대로 가져와 think_trace에 남긴다.
+
+    raw_question(P2, docs/decisions.md #70)은 사용자 원문 질문이다. 모델이 만든 tool
+    질의만으로 검색하면 사용자가 물은 하위질문이 통째로 빠질 수 있어(T-014), 원문의
+    BM25 랭킹을 후보 융합에 하나 더 넣는다. 로컬 인덱스라 추가 API 호출은 없다."""
     def search_fn(query: str) -> tuple[list[dict], list[str]]:
-        hybrid_results = hybrid_search(query, resources, top_k)
+        hybrid_results = hybrid_search(query, resources, top_k, extra_bm25_queries=[raw_question])
         outcome: RerankOutcome = rerank_search_results(query, hybrid_results)
         hits = cited_chunks(hybrid_results, outcome)
 
@@ -181,9 +186,9 @@ def run_pipeline(
     all_cited: dict[str, dict] = {}  # chunk_id -> {"id","doc"}, 여러 라운드에 걸친 중복 제거
 
     search_fns: dict[str, SearchFn] = {
-        "search_guide": _make_search_fn(guide_resources, top_k, retrieval_steps, all_cited),
+        "search_guide": _make_search_fn(guide_resources, top_k, retrieval_steps, all_cited, question),
         "search_product": (
-            _make_search_fn(product_resources, top_k, retrieval_steps, all_cited)
+            _make_search_fn(product_resources, top_k, retrieval_steps, all_cited, question)
             if product_resources is not None
             else _product_not_ready_fn
         ),

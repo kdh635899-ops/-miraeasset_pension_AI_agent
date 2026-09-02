@@ -133,12 +133,34 @@ def bm25_search(query: str, resources: Resources, top_k: int = 20) -> list[dict]
     return [_to_result(resources.id_map[i], float(scores[i]), resources) for i in order]
 
 
-def hybrid_search(query: str, resources: Resources, top_k: int = 20) -> list[dict]:
-    vec_ids = [r["chunk_id"] for r in vector_search(query, resources, RRF_POOL)]
-    bm25_ids = [r["chunk_id"] for r in bm25_search(query, resources, RRF_POOL)]
+def hybrid_search(
+    query: str,
+    resources: Resources,
+    top_k: int = 20,
+    extra_bm25_queries: tuple[str, ...] | list[str] = (),
+) -> list[dict]:
+    """query의 벡터·BM25 랭킹을 RRF로 융합해 top_k를 돌려준다.
+
+    extra_bm25_queries(P2, docs/decisions.md #70): BM25 랭킹을 더 융합한다.
+    호출부는 여기에 **사용자 원문 질문**을 넘긴다 — 모델이 만든 tool 질의가 사용자의
+    하위질문을 담지 못하면 정답 청크가 후보에 아예 못 들어오기 때문이다
+    (T-014 실측: 정답 청크 doc29.xlsx#c24가 tool 질의로는 후보 밖, 원문 BM25에서는 13위).
+    BM25는 로컬 인덱스라 **추가 API 호출이 0회**이고, 임베딩·인덱스·청킹은 건드리지 않는다.
+
+    tool 질의와 원문이 같은 문자열이어도 중복 제거하지 않는다 — 오프라인 시뮬레이션
+    (scripts/experiments/p2_rawquestion_rrf_offline.py)이 그 조건 그대로 측정됐고,
+    production이 시뮬레이션과 다른 결과를 내면 그 근거가 무효가 된다.
+    """
+    rankings = [
+        [r["chunk_id"] for r in vector_search(query, resources, RRF_POOL)],
+        [r["chunk_id"] for r in bm25_search(query, resources, RRF_POOL)],
+    ]
+    rankings += [
+        [r["chunk_id"] for r in bm25_search(q, resources, RRF_POOL)] for q in extra_bm25_queries
+    ]
 
     rrf_scores: dict[str, float] = {}
-    for ranking in (vec_ids, bm25_ids):
+    for ranking in rankings:
         for rank, chunk_id in enumerate(ranking, start=1):
             rrf_scores[chunk_id] = rrf_scores.get(chunk_id, 0.0) + 1.0 / (RRF_K + rank)
 
@@ -171,10 +193,48 @@ def run_test_queries(resources: Resources) -> None:
                 _print_result_row(i, r)
 
 
+def _demo() -> None:
+    """hybrid_search의 RRF 융합(P2 extra_bm25_queries 포함) 자체 점검 — API 호출 0회.
+
+    vector_search/bm25_search를 고정 랭킹으로 바꿔치기해 인덱스도 임베딩도 쓰지 않는다.
+    """
+    global vector_search, bm25_search
+    ids = [f"c{i}" for i in range(1, 7)]
+    resources = Resources(
+        index_name="fake",
+        chunks={i: {"source_file": "f.docx", "heading": "h", "text": i} for i in ids},
+        id_map=ids, index=None, bm25=None,
+    )
+    bm25_by_query = {"tool": ["c1", "c2", "c4"], "raw": ["c5", "c6", "c3"]}
+    original = (vector_search, bm25_search)
+    try:
+        vector_search = lambda q, r, k=20: [_to_result(i, 1.0, r) for i in ("c1", "c2", "c3")]  # noqa: E731
+        bm25_search = lambda q, r, k=20: [_to_result(i, 1.0, r) for i in bm25_by_query[q]]  # noqa: E731
+
+        base = [r["chunk_id"] for r in hybrid_search("tool", resources, top_k=6)]
+        assert base == ["c1", "c2", "c3", "c4"], base  # 원문 랭킹이 없으면 c5/c6은 등장하지 않는다
+
+        # 기본값(빈 extra)은 기존 동작과 완전히 같아야 한다 — P2를 끈 상태의 불변식.
+        assert [r["chunk_id"] for r in hybrid_search("tool", resources, top_k=6, extra_bm25_queries=[])] == base
+
+        p2 = [r["chunk_id"] for r in hybrid_search("tool", resources, top_k=6, extra_bm25_queries=["raw"])]
+        assert set(p2) - set(base) == {"c5", "c6"}, p2  # 원문 BM25가 새 후보를 데려온다
+        assert p2[0] == "c1", p2                        # 두 랭킹 모두 1위인 후보는 1위 유지
+        assert p2.index("c3") < base.index("c4"), p2    # 원문에도 잡힌 c3가 위로 올라간다
+        # 후보는 늘어나기만 하고 기존 후보가 통째로 사라지지는 않는다(top_k가 넉넉할 때).
+        assert set(base) <= set(p2), (base, p2)
+    finally:
+        vector_search, bm25_search = original
+    print("hybrid_search selftest ok (API 호출 0회)")
+
+
 def main():
     resources = load_resources()
     run_test_queries(resources)
 
 
 if __name__ == "__main__":
-    main()
+    if "--selftest" in sys.argv:
+        _demo()
+    else:
+        main()
