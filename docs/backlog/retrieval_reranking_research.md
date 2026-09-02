@@ -324,3 +324,194 @@ src/pipeline.py        : _make_search_fn이 원 question을 클로저로 보유�
 | regression set | **T-036 (0건 유지 필수), T-001 (인용 태그 획득 여부)** |
 | full gate | **필수** — targeted만으로 채택 금지 |
 | rollback | 단일 조건 분기 제거로 즉시 복귀. 저장 artifact 호환성 영향 없음 |
+
+> ⚠️ **§10 이후에서 이 E1 설계가 수정된다. 구현 시 §12의 E1'를 따를 것.**
+
+---
+
+# 부록 — 2차 조사 (ACL Anthology / Google Scholar), 2026-09-02
+
+1차 조사는 HF Daily Papers + arXiv에서 멈췄다. 지시받은 STEP 2(Scholar·Semantic Scholar·
+ACL Anthology)를 마저 수행한 결과, **근거 등급이 올라가고 E1 설계 한 곳이 수정된다.**
+
+접근성: ACL Anthology 검색 **정상**, Google Scholar **정상(CAPTCHA 없음, 계정 불필요)**,
+Semantic Scholar API는 429(공유 풀 소진)로 미사용. **계정 액세스가 필요한 지점은 없었다.**
+
+## 10. 이번 조사에서 바뀐 것 (요약)
+
+| # | 변화 | 영향 |
+|---|---|---|
+| 10-1 | **[[25]]·[[30]]·[[54]]의 "재샘플링 무효"가 P1을 기각하지 않는다** — 논문이 같은 negative result를 재현하고 그 이유를 설명 | **P1 유지 근거 강화** |
+| 10-2 | P1 근거가 preprint 1 + 워크숍 1 → **NAACL 2024 main / EMNLP 2025 main / NAACL Findings 2025** 추가 | 근거 등급 **상** |
+| 10-3 | **E1의 "batch 2분할"은 근거가 약하다.** K=20 규모에선 분할 이득이 없고, 잘 뒷받침되는 건 **순서 permutation** | **E1 → E1' 수정** |
+| 10-4 | P2 근거가 preprint(Jagerman) → **ECIR 2024 peer-reviewed** 확보 | 근거 등급 **중상** |
+| 10-5 | diversification의 위험 근거 확보(ACM CSUR 2025) | **T-036 하드 게이트 정당화** |
+| 10-6 | 생성 단계에도 같은 order-bias가 있다는 peer-reviewed 근거(MoI) | **P3 후보 신규 기록** |
+
+### 10-1. 가장 중요한 발견 — 과거 NO-GO가 P1에 적용되지 않는다
+
+[[25]]·[[30]]은 *"동일 messages 재샘플링으로 malformed citation 복구 0/8"*,
+[[54]]는 *"동일 payload 4/4 완전 동일 출력"* 을 근거로 **재시도 계열을 기각**했다.
+이 기록 때문에 "리랭커를 한 번 더 부르는" 계열 전체가 죽은 것처럼 보였다.
+
+**Found in the Middle (NAACL 2024)이 정확히 같은 실험을 하고 같은 결과를 얻었다:**
+
+> "Self-consistency uses **temperature** as their sampling strategy to produce different
+> outputs to aggregate over, **but it is ineffective for us**, perhaps because listwise
+> ranking does not admit multiple reasoning paths like chain-of-thought prompting does."
+
+그리고 결론이 "재샘플링은 안 된다"가 아니라 **"다양성이 샘플링 랜덤성이 아니라
+입력 순열에서 와야 한다"** 였다. 같은 논지가 EMNLP 2025에서도 반복된다:
+
+> "one-by-one methods are generally limited to repeating identical LLM calls,
+> **relying only on LLM stochasticity**... Batched PW methods, however, can naturally
+> **perturb the contexts** ... by using different co-candidate subsets and permutations."
+
+→ **우리 과거 실험은 전부 "동일 입력 재호출"이었다.** 논문이 실패한다고 명시한 바로 그 조건이다.
+**입력 순열을 바꾼 재호출은 한 번도 시도된 적이 없다.** [[25]]·[[30]]·[[54]]의 NO-GO는
+이 경로에 대한 반증이 아니다 — 오히려 논문 예측과 우리 실측이 일치한다는 교차검증이다.
+
+## 11. 2차 조사 primary papers
+
+### P4. Found in the Middle: Permutation Self-Consistency Improves Listwise Ranking in LLMs
+
+`aclanthology.org/2024.naacl-long.129` · arXiv 2310.07712 · **NAACL 2024 main, long (peer-reviewed)**
+Tang, Zhang, Ma, Lin, Ture
+
+- **black-box LLM 전용으로 설계됨** — CLOVA 리랭커와 동일한 접근 조건
+- 방법: 지시문은 고정한 채 **입력 리스트만 반복 셔플** → 출력 랭킹들을 Kemeny–Young
+  중심 랭킹으로 집계해 순서 편향을 marginalize
+- 이론: 랜덤 섭동 하에서 참 랭킹으로 수렴함을 증명
+- 실측: 5개 데이터셋에서 conventional inference 대비 **Mistral 34–52%, GPT-3.5 7–18%,
+  LLaMA-2 70B 8–16%** 개선
+- **샘플 수**: m=20 사용. **"a few calls already help, and returns rapidly diminish past 5–10 calls"**
+  → 우리 2~3회는 곡선의 가파른 초반 구간
+- 지연: 병렬화 가능하고 집계 시간은 샘플 수에 비례하지 않음
+
+| 항목 | 내용 |
+|---|---|
+| failure class | **A** |
+| T-xxx | T-011 / T-012 (+T-031) |
+| index rebuild | **NO** |
+| 추가 API | abstention 시에만 +2회 |
+| 구현 난이도 | **낮음** (후보 리스트 순서만 바꿔 재호출) |
+| 근거 강도 | **상** (top conference main track + 이론 보장 + black-box 조건 일치) |
+| ⚠️ 차이 | 논문은 **랭킹**을 Kemeny 집계. 우리는 **binary set**(citedDocuments)만 받으므로 union 또는 vote만 가능 |
+
+### P5. Batched Self-Consistency Improves LLM Relevance Assessment and Ranking
+
+`aclanthology.org/2025.emnlp-main.1661` · arXiv 2505.12570 · **EMNLP 2025 main (peer-reviewed)**
+Korikov, Du, Sanner, Rekabsaz
+
+우리 상황(한 번의 호출에 여러 passage → 관련성 판정)과 **가장 근접한 셋업**.
+GPT-4o / Claude Sonnet 3 / Amazon Nova Pro, 3개 데이터셋.
+
+Table 2 (AUC-PR, m=1 → m=15):
+
+| 설정 | Legal | DL-19 | Covid |
+|---|---|---|---|
+| one-by-one PW (m=1→15) | 32 → 41 | 39 → 52 | 70 → 78 |
+| **shallow 30건, 전체 1배치 + 순서셔플** | 30 → **45** | 37 → **58** | 69 → **80** |
+| shallow 30건, 10건씩 3분할(STB) | 31 → 46 | 39 → 57 | 69 → 80 |
+| deep 90건, 전체 1배치 | 16 → 26 | 22 → 48 | 52 → 67 |
+| **deep 90건, 30건씩 3분할** | **20 → 36** | 29→52 | 60 → 75 |
+
+**핵심 판독 — E1 수정 근거**:
+- **shallow(30건)에서는 전체 1배치와 분할이 사실상 동률.** 분할 이득은 deep(90건)에서만 크다.
+  **우리 K=20은 shallow 영역이므로 쪼갤 이유가 없다.**
+- 이 논문의 주장 자체가 "여러 passage를 **함께** 봐야 판정 품질이 올라간다"이다.
+  분할은 그 이점을 절반 버린다.
+- m을 올리면 모든 방법이 개선되지만 **batch permutation/composition을 쓰는 쪽이 더 빠르게** 개선된다.
+
+### P6. Inference Scaling for Bridging Retrieval and Augmented Generation (MoI)
+
+`aclanthology.org/2025.findings-naacl.409` · **NAACL 2025 Findings (peer-reviewed)**
+
+**generator bias** — 검색 결과를 개선해도 최종 출력이 나빠질 수 있다 — 를
+**retrieved context의 순열을 바꿔 여러 번 호출하고 집계**해 완화. MS MARCO ROUGE-L /
+HotpotQA EM **약 +7점**. 검색기 prior를 써서 필요한 순열 수를 줄이는 방법도 제시.
+
+→ **같은 order-bias가 리랭킹 단계뿐 아니라 생성 단계에도 있다.** 우리 파이프라인에서는
+`rag_reasoning.py:307`의 `search_result` 배열 순서가 여기 해당한다.
+현재 FAIL 8건에는 직접 해당 문항이 없어 **P3 후보로만 기록**한다([[61]] T-010류
+evidence-utilization 실패가 재발하면 첫 번째로 꺼낼 카드).
+
+### P7. GenQREnsemble: Zero-Shot LLM Ensemble Prompting for Generative Query Reformulation
+
+`arxiv.org/abs/2404.03746` · **ECIR 2024 (peer-reviewed, Springer)** · Dhole & Agichtein
+
+zero-shot 지시문의 **paraphrase 여러 개**로 서로 다른 키워드 집합을 생성해 앙상블.
+4개 IR 벤치마크에서 이전 zero-shot SOTA 대비 **nDCG@10 상대 +18%, MAP +24%**.
+
+→ **P2(원 질문 융합)의 peer-reviewed 근거.** "질의 표현 하나에 걸지 말고 여러 개를 융합하라"가
+ECIR 본회의 수준에서 검증됐다. 우리 최소형(원문 BM25 랭킹 1개 추가)은 이 앙상블의 n=2 축소판.
+
+## 12. ⭐ E1 수정 → E1'
+
+```
+E1  (구안, §9): citedDocuments=0 → 후보 20건을 rank-interleave 2분할해 2회 재호출
+E1' (수정안)  : citedDocuments=0 → 후보 20건 전체를 순서만 바꿔 2회 재호출
+                (① 역순  ② interleave 셔플 — 고정 순열, 난수 시드 불필요)
+                집계: 1차는 union. T-036 회귀 시 ≥2 vote로 강화
+```
+
+**왜 바꾸는가**
+1. P5 Table 2 — K=20 규모(shallow)에서 분할의 이득이 **없다**. 분할 이득은 K≈90에서만 나타난다.
+2. P5의 핵심 주장이 "함께 봐야 좋다"이므로 분할은 그 이점을 스스로 깎는다.
+3. P4/P5/P6 세 편이 공통으로 지목하는 지배 요인은 **순서**다.
+   ([[P1]] TS-SetRank의 분해와도 일치: b=10에서 순서 36% vs 구성 9%)
+4. 구현이 더 단순하다 — 분할·재조립 로직이 없고 리스트 순서만 바꾼다.
+
+**비용 차이(정직하게)**: 분할안은 입력 총량이 현행과 같았지만, E1'는 매 재호출이
+20건 full이라 **입력 토큰이 2배**가 된다. 0건 호출 14회 × 2회 × 약 10k토큰 ×
+1.25원/1k ≈ **+350원/게이트**. 여전히 무시 가능한 수준.
+
+**논문과 우리의 차이(반드시 명시)**
+- 논문들은 **점수 평균 / Kemeny 중심 랭킹**으로 집계한다. 우리는 리랭커가 binary set만
+  주므로 **union 또는 vote**만 가능하다. union은 recall 최대·precision 최소다.
+- 논문 수치는 m=15~20 기준이다. **우리 m=3(원본+2)에서 같은 폭을 기대하면 안 된다.**
+  다만 P4가 "a few calls already help"를 명시했으므로 부분 효과는 기대 가능하다.
+
+**안전 게이트(강화)**: ACM Computing Surveys 2025(*Towards Trustworthy RAG*)는
+*"diversity ... can introduce noisy passages that hurt reliability"* 를 지적한다.
+[[60]]의 T-036 회귀와 P2(*Drowning in Documents*)의 phantom hit이 같은 현상이다.
+→ **T-036이 SAFE_FALLBACK을 잃으면 union을 버리고 ≥2 vote로 내린다. vote로도 안 되면 폐기.**
+
+## 13. P1 / P2 결론 변화
+
+| | 1차 조사 후 | 2차 조사 후 |
+|---|---|---|
+| P1 채택 여부 | 유지 | **유지, 근거 상향(preprint→top conference 3편)** |
+| P1 설계 | batch 2분할 | **순서 permutation (E1')** |
+| P1 최대 위협 | "[[25]]/[[30]]/[[54]]가 이미 기각한 것 아닌가" | **해소** — 논문이 동일 negative result를 재현하고, 실패 원인이 "동일 입력 재호출"임을 규명 |
+| P2 채택 여부 | 2순위 | **2순위 유지, 근거 상향(ECIR 2024)** |
+| P2 위험 | 38문항 후보 전체 변화 | **위험 확인** — 검색기는 사소한 질의 변형에도 크게 흔들린다(*Investigating the robustness of RAG at the query level*, 2025). 오프라인 시뮬레이션 선행 원칙 유지 |
+| 신규 | — | **P3 (MoI, 생성단계 순열집계)** — 현재 FAIL엔 미해당, evidence-utilization 재발 시 사용 |
+
+**결론을 뒤집는 근거는 나오지 않았다.** 방향은 그대로이고, 근거 등급이 오르고
+설계 한 곳(분할 → 순열)이 교정됐다.
+
+## 14. 2차 조사에서 검토했으나 채택하지 않은 것
+
+| 논문 | venue | 미채택 사유 |
+|---|---|---|
+| REALM: Recursive Relevance Modeling | EMNLP 2025 main | LLM 상대점수를 Gaussian으로 모델링해 Bayesian 갱신 — **CLOVA는 점수를 반환하지 않는다**(binary set만) |
+| Query Decomposition for RAG: Balancing Exploration-Exploitation | EACL 2026 long | bandit + 문서 단위 relevance feedback 필요. 우리 예산·기간에 과함. 단 **분해가 유효한 lever임을 뒷받침**하므로 [[65]]의 전면 NO-GO는 "프롬프트 개입 경로"로 한정 해석할 것 |
+| DIVA (Diversify-Verify-Adapt) | NAACL 2025 long | "단일 검색은 모든 해석을 못 담는다"는 진단은 T-014와 정확히 일치하나, 프레임워크 전체가 추가 LLM 호출 다수를 요구 |
+| Corrective RAG (CRAG) | arXiv 2401.15884 (742 cit.) | "retrieval 품질 평가 → 교정 행동" 아키텍처는 E1'와 동형이지만, 웹 검색 폴백 등 우리 규정상 쓸 수 없는 교정 수단이 핵심 |
+
+## 15. 2차 조사 검색 기록 (재현용)
+
+```
+ACL Anthology
+  permutation self-consistency listwise ranking
+  query decomposition multi-aspect coverage retrieval augmented generation
+  LLM relevance judgment false negatives missed relevant passages reranking
+  ensemble of query reformulations rank fusion improves recall zero-shot retrieval
+
+Google Scholar (계정 불필요, CAPTCHA 없음)
+  GenQREnsemble zero-shot LLM ensemble prompting generative query reformulation
+  when query rewriting hurts retrieval augmented generation degradation robustness (as_ylo=2024)
+
+Semantic Scholar Graph API → 429 (공유 rate limit), 미사용
+```

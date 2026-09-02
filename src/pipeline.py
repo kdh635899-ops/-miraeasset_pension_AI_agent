@@ -58,6 +58,9 @@ class RetrievalStep:
     cited_documents: list[dict]
     suggested_queries: list[str]
     dropped_count: int
+    # E1' 순열 재질의 기록([[68]]). 리랭커를 거치지 않는 도구(lookup_fund/rank_funds)와
+    # 순열이 발동하지 않은 호출에서는 None. 외부 /answer 스키마에는 노출하지 않는다.
+    permutation_log: dict | None = None
 
 
 @dataclass
@@ -115,6 +118,7 @@ def _make_search_fn(
             cited_documents=outcome.cited_documents,
             suggested_queries=outcome.suggested_queries,
             dropped_count=outcome.dropped_count,
+            permutation_log=outcome.permutation_log,
         ))
         for d in outcome.cited_documents:
             all_cited[d["id"]] = d
