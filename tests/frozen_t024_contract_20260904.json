@@ -1,0 +1,28 @@
+{
+  "note": "reconstructed from 20260902_p2_full_gate.jsonl (tool_call id는 임의값)",
+  "question_id": "T-024",
+  "question": "KCGI 코리아목표전환형증권투자신탁4호 위험등급이 어떻게 되나요?",
+  "calls": [
+    {
+      "tool_name": "lookup_fund",
+      "tool_query": "KCGI 코리아목표전환형증권투자신탁4호",
+      "search_result": [
+        {
+          "id": "R2_KR5147430065.pdf__exact",
+          "doc": "[match_type: canonical] [query_span: KCGI코리아목표전환형증권투자신탁4호] [conflict_with: none]\n(질의와 가장 정확히 일치하는 후보 — 우선 채택 가능)\n[KCGI 코리아목표전환형증권투자신탁4 호[채권혼합](운용전환일 이후) KCGI 코리아목표전환형 증권투자신탁4 호[채권] — 5축 구조화 요약 (data/parsed_product/KR5147430065.json 기반)]\n- 위험등급: 4등급 (운용전환일 이후 5등급)\n- 상품분류: 확인 불가\n- 총보수: 확인 불가\n- 수익률: 확인 불가\n- 파서 참고사항: fees: 총보수 표 페이지 미발견; returns: 기간 헤더(최근 N년/설정일 이후) 파싱 실패\n- 시장잔고(AUM): 이 데이터셋에 존재하지 않아 확인 불가"
+        }
+      ],
+      "chunk_ids": [
+        "R2_KR5147430065.pdf#exact"
+      ]
+    }
+  ],
+  "chunk_ids": [
+    "R2_KR5147430065.pdf#exact"
+  ],
+  "allowlist": [
+    "R2_KR5147430065.pdf"
+  ],
+  "production_failure_reason": "truncated",
+  "production_retry_note": "응답 잘림 감지(maxTokens 2048→4095 재시도) → 재시도 1회 소진 후에도 복구 실패, 부분 답변 폐기"
+}

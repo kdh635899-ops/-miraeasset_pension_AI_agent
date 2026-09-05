@@ -149,12 +149,19 @@ def _finalize_answer(messages: list[dict], tools: list[dict], max_tokens: int):
     return _rag_reasoning_call(finalize_messages, tools, tool_choice="none", max_tokens=max_tokens)
 
 
+# Answer Contract 주입기. tool 결과로 확보된 evidence chunk_id 목록을 받아 "이 답변에
+# 반드시 들어가야 할 사실"을 담은 user 메시지를 만들거나, 지원 케이스가 아니면 None을
+# 반환한다(generate/answer_contract.py). None 기본값이면 기존 동작과 완전히 동일하다.
+ContractFn = Callable[[list[str]], str | None]
+
+
 def run_rag_reasoning(
     question: str,
     search_fns: dict[str, SearchFn],
     tools: list[dict] | None = None,
     max_tokens: int = 2048,
     system_prompt: str | None = None,
+    contract_fn: ContractFn | None = None,
 ) -> RagReasoningOutcome:
     """search_fns(tool 이름 → 검색 함수)를 tool 실행기로 삼아 RAG Reasoning의
     Function calling 루프를 끝까지 돌린다.
@@ -165,6 +172,11 @@ def run_rag_reasoning(
     system_prompt는 기본 None(기존 동작 무변화) — #27/#28에서 system 메시지
     개입(인용 형식 지시)이 오히려 악화시킨 전례가 있어, 실험 A/B용으로만
     옵션 주입하고 검증 없이 production 기본값을 바꾸지 않는다.
+
+    contract_fn은 tool 결과가 붙은 뒤 "반드시 답변에 들어가야 할 사실"을 user 메시지로
+    한 번 주입한다(generate/answer_contract.py). system_prompt와 달리 전역이 아니라
+    지원 케이스에서만 문자열을 반환하고, 그 외에는 None이라 기존 경로가 그대로 돈다.
+    API 호출 수는 늘지 않는다 — 기존 라운드의 messages에 메시지 1건이 추가될 뿐이다.
     """
     tools = tools or [GUIDE_TOOL]
     messages: list[dict] = []
@@ -175,6 +187,8 @@ def run_rag_reasoning(
     total_in = total_out = total_all = 0
     thinking_content = None
     had_evidence = False  # [C] 트리거 조건("cited evidence가 존재함")의 근거 플래그
+    evidence_ids: list[str] = []  # contract_fn 입력 — tool이 반환한 chunk_id 누적(중복 제거)
+    contract_injected = False
 
     for round_i in range(1, MAX_TOOL_ROUNDS + 1):
         result = _rag_reasoning_call(messages, tools, max_tokens=max_tokens)
@@ -301,6 +315,7 @@ def run_rag_reasoning(
             else:
                 hits, suggested = search_fn(query)
                 had_evidence = had_evidence or bool(hits)
+                evidence_ids += [h["chunk_id"] for h in hits if h["chunk_id"] not in evidence_ids]
                 # "#"이 포함된 원본 chunk_id를 그대로 넘기면 모델이 "#" 뒤 접미사를
                 # 태그 내용에 흘리는 현상이 실측됨 (docs/decisions.md #11) → safe id로 치환.
                 # 원본 chunk_id 복원은 tag_normalize.source_file_of()가 담당.
@@ -317,6 +332,16 @@ def run_rag_reasoning(
                 "toolCallId": call["id"],
                 "content": json.dumps(content_obj, ensure_ascii=False),
             })
+
+        # Answer Contract 주입. 지원 케이스(구조화 evidence에서 조건별 값이 결정론적으로
+        # 확정되는 질의)에서만 문자열이 돌아오고, 그 외에는 None이라 기존 path 그대로다.
+        # tool 결과 뒤·다음 생성 호출 앞이라는 위치가 frozen A/B에서 검증된 배치이고,
+        # 라운드마다 반복해서 붙이지 않도록 1회만 주입한다.
+        if contract_fn is not None and not contract_injected:
+            instruction = contract_fn(evidence_ids)
+            if instruction:
+                messages.append({"role": "user", "content": instruction})
+                contract_injected = True
 
     # [A] off-by-one: 마지막 라운드가 tool_call로 끝나 루프가 소진됐다. 방금 확보한
     # 근거로 답을 쓸 기회를 1회(답변 전용 라운드) 준다 — [C]와 동일한 경로를 재사용한다.

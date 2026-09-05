@@ -18,6 +18,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import utils.encoding  # noqa: E402  (Windows 콘솔 UTF-8 강제)
 
 from clova.client import get_usage, reset_usage, start_request  # noqa: E402
+from generate.answer_contract import (  # noqa: E402
+    MODE_A,
+    MODE_B,
+    AnswerPlan,
+    build_answer_plan,
+    planner_enabled,
+    render_contract_instruction,
+    render_deterministic_answer,
+    render_missing_claims,
+    select_mode,
+    validate_claims,
+)
 from generate.conditional import apply_conditional_scaffold  # noqa: E402
 from generate.rag_reasoning import (  # noqa: E402
     GUIDE_TOOL,
@@ -160,6 +172,25 @@ def _make_direct_fn(
     return direct_fn
 
 
+def _planner_mode_a(plan_holder: list[AnswerPlan], cited_ids: set[str]) -> tuple[str, str] | None:
+    """[8] Execution Router MODE A — HCX 답변이 어차피 폐기되는 자리에서만 결정론 렌더러를
+    쓴다(선택 근거는 answer_contract.select_mode 주석). 비교 대상이 SAFE_FALLBACK(정보량
+    0)이므로 여기서 MODE A는 구조적으로 후퇴가 불가능하다.
+
+    렌더 결과도 verify_answer를 다시 통과해야 채택한다 — Planner가 L2를 대체하지 않는다.
+    통과하지 못하면 None을 돌려 기존 SAFE_FALLBACK 경로를 그대로 둔다."""
+    if not plan_holder:
+        return None
+    plan = plan_holder[0]
+    if select_mode(plan, hcx_answer_usable=False) != MODE_A:
+        return None
+    answer, summary = verify_answer(render_deterministic_answer(plan), cited_ids)
+    if answer == SAFE_FALLBACK:
+        return None
+    claims = len(plan.required_claims)
+    return answer, (f"{MODE_A} 복구(HCX 생성 0회, required_claims {claims}/{claims}) · {summary}")
+
+
 def _product_not_ready_fn(query: str) -> tuple[list[dict], list[str]]:
     """product 인덱스가 아직 준비되지 않은 동안 PRODUCT_TOOL 자리를 채우는 스텁.
     빈 검색 결과 대신 suggested_queries로 사유를 알려 모델이 안내문서로 되돌아가게 한다."""
@@ -202,11 +233,28 @@ def run_pipeline(
         "rank_funds": _make_direct_fn(rank_funds, "product_rank", retrieval_steps, all_cited),
     }
 
+    # Answer Planner [2]~[7] — 구조화 evidence(data/parsed_product의 조건→값 dict)에서
+    # 답변에 반드시 들어가야 할 사실을 코드가 먼저 확정해, 모델이 조건 하나로 뭉뚱그리지
+    # 못하게 한다. 지원 케이스가 아니면 None을 돌려주므로 기존 경로(MODE C)가 그대로 돈다.
+    # allowlist는 여기서 계산하지 않고 호출 시점에 all_cited(검색 클로저가 채운다)에서
+    # 만든다 — L2가 쓰는 것과 같은 granularity를 공유하기 위함이다.
+    plan_holder: list[AnswerPlan] = []
+
+    def plan_fn(evidence_ids: list[str]) -> str | None:
+        plan = build_answer_plan(
+            question, evidence_ids, cited_source_files(list(all_cited.values())),
+        )
+        if plan is None:
+            return None
+        plan_holder.append(plan)
+        return render_contract_instruction(plan)   # MODE B 지시문
+
     outcome = run_rag_reasoning(
         question,
         search_fns,
         tools=[GUIDE_TOOL, PRODUCT_TOOL, LOOKUP_FUND_TOOL, RANK_FUNDS_TOOL],
         system_prompt=system_prompt,
+        contract_fn=plan_fn if planner_enabled() else None,
     )
 
     usage = get_usage()
@@ -215,17 +263,27 @@ def run_pipeline(
         # 재시도 1회까지 소진하고도 응답이 잘렸거나 태그가 손상됨 — 부분 답변은
         # 결론·인용 태그가 함께 소실될 수 있어 쓰지 않는다(잘림과 근거 부족을 구분해
         # 기록: L2 실패가 아니라 "잘림"이 원인임을 verify_summary에 명시한다).
+        # 단, Planner가 이번 실행에서 완전한 plan을 확보했다면 그 자리를 SAFE_FALLBACK
+        # 대신 MODE A 결정론 렌더로 채운다 — T-024의 production 실패가 정확히 이 경로였다.
+        trunc_answer = SAFE_FALLBACK
+        trunc_summary = f"L1.5 실패({outcome.retry_note}) → SAFE_FALLBACK 대체"
+        trunc_reason = outcome.failure_reason or "truncated"
+        recovered = _planner_mode_a(plan_holder, cited_source_files(list(all_cited.values())))
+        if recovered:
+            trunc_answer, note = recovered
+            trunc_summary = f"L1.5 실패({outcome.retry_note}) → {note}"
+            trunc_reason = None
         return PipelineResult(
             question=question,
-            answer=SAFE_FALLBACK,
+            answer=trunc_answer,
             cited_documents=list(all_cited.values()),
             thinking_content=outcome.thinking_content,
             retrieval_steps=retrieval_steps,
             arithmetic_annotations=[],
             tag_recovery_log=[],
-            verify_summary=f"L1.5 실패({outcome.retry_note}) → SAFE_FALLBACK 대체",
+            verify_summary=trunc_summary,
             retry_note=outcome.retry_note,
-            failure_reason=outcome.failure_reason or "truncated",
+            failure_reason=trunc_reason,
             tool_call_log=outcome.tool_call_log,
             rounds_used=outcome.rounds_used,
             token_usage=usage,
@@ -255,6 +313,38 @@ def run_pipeline(
     failure_reason = outcome.failure_reason
     if failure_reason is None and ("L0 실패" in verify_summary or "L2 실패" in verify_summary):
         failure_reason = "verification_failed"
+
+    # ─── [8] Execution Router + [9] Claim Contract Validator ────────────────
+    # Planner가 이번 실행에서 plan을 만들었다면 두 갈래로 처리한다.
+    #   답변이 폐기됨(SAFE_FALLBACK)  → MODE A 결정론 렌더로 대체 (정보량 0 → 완전)
+    #   답변이 살아있음                → MODE B 유지 + 누락 claim만 결정론적으로 부착
+    # 살아있는 답변을 MODE A로 통째 대체하지 않는 이유는 select_mode() 주석 참조 —
+    # 복합 질의의 다른 하위질문을 날려 요구사항 충족(지표 3)을 되레 깎는다.
+    if plan_holder:
+        plan = plan_holder[0]
+        verify_summary += f" / Answer Planner({plan.intent}) 발동 · {' '.join(plan.trace)}"
+        if final_answer == SAFE_FALLBACK:
+            recovered = _planner_mode_a(plan_holder, cited_ids)
+            if recovered:
+                final_answer, note = recovered
+                verify_summary += f" / {note}"
+                failure_reason = None
+        else:
+            result = validate_claims(final_answer, plan)
+            total = len(plan.required_claims)
+            verify_summary += (
+                f" / {MODE_B} required_claims {total - len(result.missing)}/{total} 충족"
+            )
+            if result.missing:
+                # 부착 후에도 L0/L2를 다시 통과해야 채택한다(Planner가 L2를 대체하지 않는다).
+                patched = f"{final_answer}\n\n{render_missing_claims(plan, result.missing)}"
+                candidate, patch_summary = verify_answer(patched, cited_ids)
+                if candidate != SAFE_FALLBACK:
+                    final_answer = candidate
+                    verify_summary += (
+                        f" → {MODE_A} 누락 claim {len(result.missing)}건 부착(코드 생성) · "
+                        f"{patch_summary}"
+                    )
 
     # 조건부 추천 질의(§2-마)에 answer_policy.md §3의 ①·④를 코드로 부착한다.
     # 검증 이후에 실행한다 — 붙이는 문장이 전부 질문·고지라 인용이 필요 없고,
