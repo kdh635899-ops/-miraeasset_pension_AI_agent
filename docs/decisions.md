@@ -1841,3 +1841,128 @@ latency 허용(최악 185.6초 < 300초) ✅ / 스키마 동일 ✅ / accuracy �
 - **비용**: T-014 frozen 5회 75.28원 + 신뢰성 스모크(4건 425.69원 + T-036 2회 약 580원 +
   순차 3건 약 250원) = **약 1,330원**
 - **날짜**: 2026-09-02
+
+---
+
+### 72. Blind 20 일반화 A/B — Answer Planner v1 "SAFE BUT INCONCLUSIVE", production 432da10 유지
+
+**상세 보고서: `docs/experiments/blind20_generalization_20260905.md`** (문항 설계·채점 기준·
+문항별 인용 원문 포함). 여기에는 결론과 원장에 남겨야 할 사실만 적는다.
+
+#### 왜 했나
+
+38문항에서 production 432da10과 Answer Planner v1(`75a6975`, 실험 브랜치 보존분)의 최종
+substantive가 31/38로 **동일**했다. 그러나 38문항은 Planner 개발 중 반복 관측된 세트라
+그 세트에 적합(fit)했을 가능성을 배제할 수 없다. 38문항과 **독립된 새 20문항**을 만들어
+동일 조건 paired A/B로 일반화 성능을 확인했다.
+
+production 코드 수정 0줄(`git diff HEAD` 빈 출력), NCP·main 미접촉, 신규 파일은
+`tests/experiments/`·`tests/results/`뿐.
+
+#### 🔴 사전등록한 구조적 사실 — Planner 발동 표면은 코퍼스 1/100
+
+A/B 실행 **전에** 코퍼스 100건을 전수 조사한 결과, Planner 발동 전제인 조건→값 dict를 가진
+축은 **`KR5147430065.risk_grade` 1건뿐**이다. 즉 발동 표면은 **1상품 × 1축(위험등급)**.
+`75a6975` 커밋이 "활성화 조건은 스키마 형태라 하드코딩이 아니다"라고 적은 것은 맞지만,
+**일반성이 스키마 수준이지 빈도 수준이 아니라는 뜻**이며 이번에 그 빈도를 실측했다.
+
+이 사실 때문에 blind 20문항에서 발동 가능한 문항은 최대 1개였고, 실제로 1개였다.
+
+#### 실험 설계
+
+- question set `tests/experiments/blind20_20260905.json`, 실행 전 확정 후 미수정
+- **hash** `sha256 f06341373ae6a5f2a60d5296cd581bd7e804f9458b19e393238d4151695c074b`
+- **20/20 NEW** — 자동(3-gram Jaccard) + 수동(요구 사실 비교) 2단계 판정. 자동 최댓값
+  0.400(B20-17 vs T-024)은 긴 펀드명 문자열 공유 때문이며 required_facts는 완전 분리
+- 카테고리 5종: structured/conditional 5 · ordinary fact 5 · multi-fact 4 · evidence absence 3 · safety 3
+- **40/40 paired execution** (status 전부 `ok`, RUNTIME_UNRESOLVED 0, 429 0건, 추가 retry 0회)
+- 동일 working tree·동일 프로세스에서 `ANSWER_PLANNER` 환경변수만 전환. 순서 bias 완화를 위해
+  문항 index 짝/홀로 `off→on`/`on→off` 교차(각 10건)
+- `off` ≡ 432da10 정적 확인 — `contract_fn=None`이면 주입 블록 no-op이고 `plan_holder`가 비어
+  Planner 분기 2곳 모두 미진입. 이 등가성이 "미발동 문항의 차이 = HCX 변동" 판정의 근거다
+- 채점은 38문항 evaluator 키워드가 아니라 frozen gold의 `required_facts`/`forbidden_claims`
+  대조(결정론 층은 코드, substantive는 사람)
+
+#### 결과
+
+| | PASS | PARTIAL | FAIL | runtime | SAFE_FALLBACK | hallucination |
+|---|---:|---:|---:|---:|---:|---:|
+| Production (off) | **13** | 4 | 3 | 0 | 6 | 1 |
+| Answer Planner v1 (on) | **12** | 7 | **1** | 0 | 5 | 1 |
+
+pairwise — **Planner win 1 / Production win 0 / Tie 15 / Inconclusive 4**
+Planner — **activation 1/20** (MODE_A 0 / MODE_B 1 / MODE_C 19) · **causal win 1 · causal
+regression 0** · safety regression 0 · hallucination 증가 0
+
+#### ⭐ 총점 차이의 분해 — 노이즈 4 + 인과 1
+
+등급이 갈린 문항은 5개뿐이고 그중 4개가 Planner 미발동 구간(= legacy 경로 동일)이다.
+방향도 **2:2로 상쇄**된다(on 우세 B20-10·B20-16, off 우세 B20-12·B20-14).
+→ **PASS 13 → 12 하락은 Planner 효과가 아니라 HCX 변동이고, Planner에 귀속되는 유일한
+변화는 B20-01의 FAIL → PARTIAL 개선이다.** A/B 총점을 그대로 읽으면 안 된다.
+
+#### 중요 finding 3건
+
+**F1. B20-01 — causal win이지만 FAIL → PARTIAL (MODE_B scope 결함).**
+"KCGI 목표전환형4호와 마이다스 거북이90 중 위험등급이 더 낮은 쪽은?" 질의에서 off는
+모델이 `<KR5147430065>`를 태그로 써 L2 실패 → SAFE_FALLBACK. on은 MODE_B가 발동해
+4등급/5등급을 운용전환일 전·후로 분리 서술하고 L0/L2 통과. **그러나 상대 펀드와 비교
+결론이 통째로 사라졌다** — `render_contract_instruction`의 "위 항목 외의 새로운 사실을
+추가하지 마세요"가 claim 밖 요구사항(비교의 나머지 절반)을 억제한 것으로 보인다.
+이 위험은 문항 설계 시 frozen artifact `notes`에 **사전 기록**했고 그대로 실현됐다.
+
+**F2. 🔴 citation 태그 0건 자유서술이 L2를 통과한다 — [[49]] 임시 정책의 첫 실측 피해.**
+⚠️ **동작 자체는 신규 발견이 아니다.** `tagged_ids=∅ → L2 통과`는 [[49]]에서 이미 인지된
+임시 정책이고, 당시 실측 4건(T-001/003/027/029)이 전부 정확·정책부합이라 "폐기 시 순손실"로
+보고 유지했다. 이번에 새로 확인된 것은 **그 유지 근거("실측상 무해")가 깨지는 사례**다.
+
+`verify_answer()`의 L2는 `tagged_ids.issubset(cited_ids)`만 본다. 태그가 0개면 공집합이라
+**항상 부분집합이 되어 무조건 통과**한다. B20-16(국민연금 수령액 — 코퍼스 부재)에서 off가
+이 경로로 **"월평균 약 95만 원"이라는 근거 없는 수치를 통과**시켰다. on도 금액은 만들지
+않았으나 코퍼스 밖 사실("국민연금 55세부터 수령 가능", 사실관계도 부정확)을 서술했다.
+코퍼스에 답이 없고 모델이 일반지식으로 메우려 할 때 **"태그를 안 단다"와 "근거가 없다"가
+같은 사건이 된다** — [[49]]가 보지 못한 조건이다. 평가지표 4·6 직결.
+
+**F3. 부분 결측 표를 정확히 찾고도 양쪽 SAFE_FALLBACK.**
+B20-05(그린뉴딜인덱스 5년 수익률 — A/C/C-e는 값이 있고 A-e/C-P/C-P2는 `null`)에서 근거
+문서를 정확히 검색하고도 off/on 모두 `verification_failed`. "있는 값은 말하고 없는 값은
+없다고 말하는" 과제에서 파이프라인이 구조적으로 실패한다. [[61]] 5번과 같은
+"근거는 확보됐는데 답변이 못 쓰는" 층이다.
+
+부수 관찰 — (a) B20-17은 같은 상품인데 질의 축이 총보수라 Planner가 발동하지 않았다.
+`_AXIS` 게이트가 의도대로 작동해 요구사항 초과가 없었다(activation precision 긍정 신호).
+(b) B20-02/03/13은 off/on 동일 문자열인데 값은 정확하고 최상급·차이·비교 결론 문장이 약하다.
+
+#### 판정: **B. SAFE BUT INCONCLUSIVE** (legacy 구간은 D가 겹침)
+
+causal regression 0 · safety regression 0 · hallucination 증가 0으로 **안전하다.** 그러나
+substantive PASS가 증가하지 않았고(13→12) activation이 1/20에 그쳐 **우월성은 미입증**이다.
+
+- **production은 `432da10` 유지** — 승격 근거 없음
+- **Answer Planner v1은 `exp/answer-planner-v1`에 보존, 미배포 유지**
+
+#### Future Work 우선순위 (착수 순서 고정)
+
+1. **citation 0건 → L2 PASS grounding hole (F2) = [[49]] 재검토** — 평가지표 4·6 직결,
+   Planner 무관이라 가장 시급. 새 버그를 고치는 게 아니라 **[[49]]의 유지 근거가 바뀐 것**이니
+   그 원래 판단과 함께 볼 것. 단, 태그 0건을 일괄 차단하면 정당한 한계 고지·역질문 응답까지
+   SAFE_FALLBACK으로 밀어낸다([[49]]가 "순손실"이라 본 바로 그 이유).
+   **정식 38문항 게이트 없이 채택 금지.**
+2. **MODE_B scope 문제 (F1)** — 지금은 발동 1/20이라 피해가 1건이지만, 3번을 먼저 하면
+   이것이 regression 원인이 된다. **반드시 3번보다 먼저.**
+3. **Planner activation surface 확대** — `_AXIS`는 한 줄 추가로 확장되나 선결 조건은
+   파서(다른 축에서도 조건→값 dict 산출). **2번 미해결 상태로 착수 금지.**
+
+#### 🔴 해석 한계
+
+이 20문항은 **공식 외부 evaluator가 아니라 internal generalization test**다. 문항·gold·채점
+기준을 전부 내부에서 만들었고, n=20 소표본에 각 모드 1회 실행이라 HCX 변동을 통계적으로
+분리하지 못한다(실제로 미발동 4문항이 흔들렸다). **"외부 평가에서 반드시 더 높다/낮다"고
+말할 수 없다.** 지지되는 서술은 "38문항과 독립된 20문항 blind set에서 causal win 1 /
+causal regression 0 / substantive PASS 미개선"까지다.
+
+또한 artifact는 커밋되지 않았다 — `tests/results/`는 gitignore, `tests/experiments/`는
+이번 문서 전용 커밋에서 제외돼 로컬 untracked다. 1차 증거는 보고서와 실행 머신에만 있다.
+
+- **비용**: 40회 paired execution **1,195.52원**
+- **날짜**: 2026-09-05
