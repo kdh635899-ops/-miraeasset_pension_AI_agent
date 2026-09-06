@@ -117,7 +117,7 @@ docker run -d -p 80:8000 --env-file .env --name pension-agent pension-agent
 - `src/ingest/` — 데이터 파싱·청킹·인덱싱
 - `src/retrieve/` — BM25 + 벡터 검색
 - `src/generate/` — 답변 생성 파이프라인
-- `src/verify/` — L0~L3 검증 (스키마/정책/근거성/요구사항 충족)
+- `src/verify/` — L0/L1/L1.5/L2 검증 (빈 답변/산술 재검증/잘림 감지/근거성)
 - `docs/` — 설계 문서 (`연금Agent_개발계획.md`가 상세 설계 원본)
 - `data/` — 원천 데이터 (git 미포함, 468MB)
 
