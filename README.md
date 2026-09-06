@@ -2,6 +2,8 @@
 
 미래에셋 AI Festival 2026 예선 제출용 연금 상담 AI Agent.
 
+📄 **[기술제안서 (docs/technical_proposal.md)](docs/technical_proposal.md)**
+
 ## 평가용 End-point
 
 ```
